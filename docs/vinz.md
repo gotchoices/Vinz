@@ -373,3 +373,5 @@ Once a keyholder enters an error state (`error !== null`), all subsequent calls 
 | `ensureValidPrivateKey(key)` | Validate a 32-byte secp256k1 scalar |
 | `evaluatePolynomial(coeffs, x, n?)` | Modular polynomial evaluation |
 | `lagrangeInterpolateAtZero(points, n?)` | Reconstruct `P(0)` from `t` points |
+| `generateSchnorrPoK(secret, commitment)` | Generate Schnorr proof-of-knowledge for a commitment |
+| `verifySchnorrPoK(commitment, proof)` | Verify a Schnorr proof-of-knowledge |
