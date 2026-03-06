@@ -42,8 +42,6 @@ export function initParticipantContributionState(termsHash: string, participantI
 
 /** Helper to initialize participant verification state */
 export function initParticipantVerificationState(termsHash: string, participantId: string): ParticipantVerificationState {
-	// Default to undefined until explicitly set to true or false during verification
-	// @ts-ignore // Allow undefined initially, although the type might expect boolean
 	return { termsHash, participantId, verified: undefined };
 }
 
