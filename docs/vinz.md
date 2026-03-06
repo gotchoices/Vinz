@@ -173,25 +173,41 @@ The reconstructed value is the private key corresponding to `PK`.
 
 ## Encryption Scheme
 
-Vinz implements ECIES-style (Elliptic Curve Integrated Encryption Scheme) threshold encryption:
+Vinz implements ECIES with ChaCha20-Poly1305 AEAD (Authenticated Encryption with Associated Data) for threshold encryption.
+
+### Wire Format
+
+```
+ephemeralPubKey (33 bytes, compressed) || nonce (12 bytes) || ciphertext + tag (N + 16 bytes)
+```
+
+Total overhead per message: 61 bytes (33 + 12 + 16).
 
 ### Encrypt
 
 1. Generate an ephemeral keypair `(e, E = G·e)`
 2. Compute shared point `S = PK · e` (ECDH with composite public key)
-3. Derive encryption key `K = SHA-256(S_compressed)`
-4. XOR the message with `K` (repeating as needed)
-5. Output `E_compressed ‖ ciphertext`
+3. Derive 32-byte encryption key `K = SHA-256(S_compressed)`
+4. Encrypt the message with `ChaCha20-Poly1305(K, nonce=0)` — produces ciphertext + 16-byte authentication tag
+5. Output `E_compressed ‖ nonce ‖ ciphertext+tag`
+
+The nonce is 12 zero bytes. This is safe because each encryption generates a fresh ephemeral keypair, so the derived key `K` is unique per ciphertext — a `(key, nonce)` pair is never reused.
 
 ### Decrypt
 
 1. Reconstruct the private key `sk` from `t` revealed shares (Lagrange interpolation)
-2. Parse ephemeral public key `E` from the first 33 bytes
-3. Compute shared point `S = E · sk`
-4. Derive decryption key `K = SHA-256(S_compressed)`
-5. XOR the ciphertext with `K` to recover plaintext
+2. Validate minimum ciphertext length (61 bytes)
+3. Parse ephemeral public key `E` (33 bytes), nonce (12 bytes), and sealed ciphertext+tag
+4. Compute shared point `S = E · sk`
+5. Derive decryption key `K = SHA-256(S_compressed)`
+6. Decrypt and authenticate with `ChaCha20-Poly1305(K, nonce)` — throws on tag mismatch
 
-The security relies on the ECDH assumption: without `sk`, an attacker cannot compute `S` from `E` and `PK` alone.
+### Security Properties
+
+- **Confidentiality**: ChaCha20 stream cipher (256-bit key)
+- **Authentication**: Poly1305 MAC detects any ciphertext tampering, including bit-flips and truncation
+- **ECDH assumption**: without `sk`, an attacker cannot compute `S` from `E` and `PK` alone
+- **Cipher library**: `@noble/ciphers` — pure JS, audited, same ecosystem as `@noble/secp256k1`
 
 ---
 
@@ -267,6 +283,7 @@ index.ts (barrel)
 Vinz has no Node.js-specific dependencies. All cryptographic operations use:
 
 - `@noble/secp256k1` — pure JavaScript, works in browsers, Node, React Native, Deno
+- `@noble/ciphers` — ChaCha20-Poly1305 AEAD, same pure JS ecosystem
 - `multiformats` — universal codec library
 - `uint8arrays` — platform-agnostic byte manipulation
 - `TextEncoder`/`TextDecoder` — available in all modern runtimes

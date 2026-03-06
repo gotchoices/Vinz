@@ -1,4 +1,5 @@
 import { ProjectivePoint as Point, utils, CURVE } from '@noble/secp256k1';
+import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { concat as uint8ArrayConcat } from 'uint8arrays/concat';
 import {
 	bigintToBytes,
@@ -50,11 +51,18 @@ export function calculateCompositePublicKey(stateView: Readonly<DKGStateView>): 
 // These functions operate *after* a successful DKG produced a compositePublicKey
 // and keyholders have their final (private) shares.
 
+/** AEAD nonce: 12 zero bytes. Safe because each encryption uses a fresh ephemeral key. */
+const ZERO_NONCE = new Uint8Array(12);
+
+/** Minimum ciphertext length: 33 (ephemeral pubkey) + 12 (nonce) + 16 (AEAD tag) */
+const MIN_CIPHERTEXT_LEN = 61;
+
 /**
- * Encrypts data using the composite public key (ECIES-like).
+ * Encrypts data using the composite public key (ECIES + ChaCha20-Poly1305 AEAD).
+ * Wire format: ephemeralPubKey (33) || nonce (12) || ciphertext+tag
  * @param message The message string.
  * @param compositePublicKey The public key from a completed DKG.
- * @returns Encrypted data (ephemeral pubkey || ciphertext).
+ * @returns Encrypted data.
  */
 export async function encryptData(message: string, compositePublicKey: Uint8Array): Promise<Uint8Array> {
 	const ephemeralPrivBytes = utils.randomPrivateKey();
@@ -67,11 +75,8 @@ export async function encryptData(message: string, compositePublicKey: Uint8Arra
 	const encryptionKey = await hashBytes(sharedSecretBytes);
 
 	const messageBytes = new TextEncoder().encode(message);
-	const ciphertext = new Uint8Array(messageBytes.length);
-	for (let i = 0; i < messageBytes.length; i++) {
-		ciphertext[i] = messageBytes[i]! ^ encryptionKey[i % encryptionKey.length]!;
-	}
-	return uint8ArrayConcat([ephemeralPubKeyBytes, ciphertext]);
+	const sealed = chacha20poly1305(encryptionKey, ZERO_NONCE).encrypt(messageBytes);
+	return uint8ArrayConcat([ephemeralPubKeyBytes, ZERO_NONCE, sealed]);
 }
 
 /**
@@ -130,26 +135,30 @@ export function reconstructPrivateKey(
 
 /**
  * Decrypts data using a reconstructed threshold private key.
+ * Wire format: ephemeralPubKey (33) || nonce (12) || ciphertext+tag
  * @param encryptedData The encrypted data (output of encryptData).
  * @param reconstructedPrivateKey The private key from reconstructPrivateKey.
  * @returns The original plaintext message.
+ * @throws On tampered ciphertext, wrong key, or malformed input.
  */
 export async function decryptDataWithReconstructedKey(
 	encryptedData: Uint8Array,
 	reconstructedPrivateKey: Uint8Array
 ): Promise<string> {
+	if (encryptedData.length < MIN_CIPHERTEXT_LEN) {
+		throw new Error(`Ciphertext too short: ${encryptedData.length} bytes (minimum ${MIN_CIPHERTEXT_LEN})`);
+	}
+
 	const validPrivKeyScalar = utils.normPrivateKeyToScalar(ensureValidPrivateKey(reconstructedPrivateKey));
 	const ephemeralPubKeyBytes = encryptedData.slice(0, 33);
-	const ciphertext = encryptedData.slice(33);
+	const nonce = encryptedData.slice(33, 45);
+	const sealed = encryptedData.slice(45);
 
 	const ephemeralPubPoint = Point.fromHex(ephemeralPubKeyBytes);
 	const sharedPoint = ephemeralPubPoint.multiply(validPrivKeyScalar);
 	const sharedSecretBytes = sharedPoint.toRawBytes(true);
 	const decryptionKey = await hashBytes(sharedSecretBytes);
 
-	const plainBytes = new Uint8Array(ciphertext.length);
-	for (let i = 0; i < ciphertext.length; i++) {
-		plainBytes[i] = ciphertext[i]! ^ decryptionKey[i % decryptionKey.length]!;
-	}
+	const plainBytes = chacha20poly1305(decryptionKey, nonce).decrypt(sealed);
 	return new TextDecoder().decode(plainBytes);
 }

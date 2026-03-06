@@ -50,6 +50,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@noble/ciphers": "^2.1.1",
     "@noble/secp256k1": "^2.2.3",
     "multiformats": "^13.3.2",
     "uint8arrays": "^5.1.0"

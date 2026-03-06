@@ -841,8 +841,8 @@ describe('Vinz DKG', () => {
 		it('should encrypt and decrypt an empty message', async () => {
 			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(3, 2);
 			const encrypted = await encryptData('', compositePublicKey!);
-			// Encrypted should just be the 33-byte ephemeral pubkey with no ciphertext bytes
-			expect(encrypted).to.have.lengthOf(33);
+			// Encrypted: 33 (ephemeral pubkey) + 12 (nonce) + 16 (AEAD tag) = 61 bytes for empty message
+			expect(encrypted).to.have.lengthOf(61);
 
 			const revealingIds = successfulIds.slice(0, 2);
 			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
@@ -868,6 +868,64 @@ describe('Vinz DKG', () => {
 
 		it('should throw from lagrangeInterpolateAtZero with zero points', () => {
 			expect(() => lagrangeInterpolateAtZero([], 101n)).to.throw('zero points');
+		});
+	});
+
+	describe('AEAD Encryption (ChaCha20-Poly1305)', () => {
+		let compositePublicKey: Uint8Array;
+		let reconstructedPrivKey: Uint8Array;
+
+		before(async () => {
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey: cpk } = await runFullDKG(3, 2);
+			compositePublicKey = cpk!;
+			const revealingIds = successfulIds.slice(0, 2);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
+			reconstructedPrivKey = reconstructPrivateKey(revealedShares, deal.terms.threshold);
+		});
+
+		// Round-trip tests for various message lengths
+		for (const [label, len] of [['empty (0)', 0], ['1-byte', 1], ['31-byte', 31], ['32-byte (key-size boundary)', 32], ['33-byte (over key-size)', 33], ['1000-byte (large)', 1000]] as const) {
+			it(`should round-trip a ${label} message`, async () => {
+				const msg = 'x'.repeat(len);
+				const encrypted = await encryptData(msg, compositePublicKey);
+				const decrypted = await decryptDataWithReconstructedKey(encrypted, reconstructedPrivKey);
+				expect(decrypted).to.equal(msg);
+			});
+		}
+
+		it('should detect tampered ciphertext bytes', async () => {
+			const encrypted = await encryptData('tamper test', compositePublicKey);
+			const tampered = new Uint8Array(encrypted);
+			// Flip a byte in the ciphertext portion (after 33 pubkey + 12 nonce = 45)
+			tampered[50] = tampered[50]! ^ 0xff;
+			await expect(decryptDataWithReconstructedKey(tampered, reconstructedPrivKey)).to.be.rejected;
+		});
+
+		it('should detect tampered ephemeral public key', async () => {
+			const encrypted = await encryptData('pubkey tamper', compositePublicKey);
+			const tampered = new Uint8Array(encrypted);
+			// Flip a byte in the ephemeral public key (first 33 bytes)
+			tampered[5] = tampered[5]! ^ 0xff;
+			await expect(decryptDataWithReconstructedKey(tampered, reconstructedPrivKey)).to.be.rejected;
+		});
+
+		it('should detect tampered AEAD tag', async () => {
+			const encrypted = await encryptData('tag tamper', compositePublicKey);
+			const tampered = new Uint8Array(encrypted);
+			// Flip the last byte (part of the 16-byte AEAD tag)
+			tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0xff;
+			await expect(decryptDataWithReconstructedKey(tampered, reconstructedPrivKey)).to.be.rejected;
+		});
+
+		it('should reject truncated ciphertext', async () => {
+			const encrypted = await encryptData('truncate test', compositePublicKey);
+			const truncated = encrypted.slice(0, encrypted.length - 1);
+			await expect(decryptDataWithReconstructedKey(truncated, reconstructedPrivKey)).to.be.rejected;
+		});
+
+		it('should reject ciphertext shorter than minimum length', async () => {
+			const tooShort = new Uint8Array(60);
+			await expect(decryptDataWithReconstructedKey(tooShort, reconstructedPrivKey)).to.be.rejectedWith('too short');
 		});
 	});
 
@@ -1055,9 +1113,8 @@ describe('Vinz DKG', () => {
 			// (using only 2 points to interpolate a degree-2 polynomial)
 			const wrongPrivKey = reconstructPrivateKey(revealedShares, 2);
 
-			// The wrong key should NOT decrypt correctly
-			const wrongDecrypted = await decryptDataWithReconstructedKey(encrypted, wrongPrivKey);
-			expect(wrongDecrypted).to.not.equal(message);
+			// The wrong key should fail AEAD authentication
+			await expect(decryptDataWithReconstructedKey(encrypted, wrongPrivKey)).to.be.rejected;
 		});
 
 		it('should reconstruct correctly with different subsets of threshold=3 from n=5', async () => {
