@@ -35,7 +35,17 @@ export function ensureValidPrivateKey(key: Uint8Array): Uint8Array {
 	}
 }
 
-// Evaluate polynomial P(x) = coeffs[0] + coeffs[1]*x + ... + coeffs[k]*x^k mod n
+/**
+ * Evaluate polynomial P(x) = coeffs[0] + coeffs[1]*x + ... + coeffs[k]*x^k mod n.
+ *
+ * **Timing note:** Uses JavaScript BigInt arithmetic, which is not constant-time.
+ * Execution duration may vary with the magnitude of operands, theoretically leaking
+ * information about secret coefficients via timing side-channels. In practice this
+ * is difficult to exploit: JS runtimes add significant noise (JIT, GC), and this
+ * function is called infrequently (DKG setup, not in a tight loop). A constant-time
+ * replacement would require WASM or native code, breaking the pure-JS cross-platform
+ * constraint. See docs/vinz.md "Known Limitations" for further discussion.
+ */
 export function evaluatePolynomial(coeffs: bigint[], x: bigint, n: bigint = CURVE.n): bigint {
 	let result = 0n;
 	let xPower = 1n;
@@ -47,8 +57,15 @@ export function evaluatePolynomial(coeffs: bigint[], x: bigint, n: bigint = CURV
 	return (result + n) % n;
 }
 
-// Lagrange interpolation to find P(0) given points {x_i, y_i}
-// Points should be { x: participantId (bigint, non-zero index), y: shareValue (bigint) }
+/**
+ * Lagrange interpolation to find P(0) given points {x_i, y_i}.
+ * Points should be { x: participantId (bigint, non-zero index), y: shareValue (bigint) }.
+ *
+ * **Timing note:** Uses JavaScript BigInt arithmetic and `etc.invert` (extended
+ * Euclidean GCD), neither of which is constant-time. Share values and participant
+ * indices may influence execution duration. The same practical mitigations apply as
+ * for {@link evaluatePolynomial} — see docs/vinz.md "Known Limitations".
+ */
 export function lagrangeInterpolateAtZero(points: { x: bigint; y: bigint }[], n: bigint = CURVE.n): bigint {
 	let secret = 0n;
 	const k = points.length;

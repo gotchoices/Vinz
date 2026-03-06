@@ -217,6 +217,28 @@ Feldman VSS provides three properties that basic Shamir's Secret Sharing lacks:
 2. **Composite public key** — the scheme naturally yields a public key for the shared secret
 3. **No trusted dealer** — every participant contributes; the secret emerges from their combined polynomials
 
+### Known Limitations
+
+#### BigInt Timing Side-Channel (T7)
+
+The helper functions `evaluatePolynomial` and `lagrangeInterpolateAtZero` in `helpers.ts` perform modular arithmetic on secret values using JavaScript `BigInt`. BigInt operations are **not constant-time** — execution duration can vary with operand magnitude. The `etc.invert` function from `@noble/secp256k1` (extended Euclidean GCD) is also explicitly non-constant-time.
+
+This means an attacker who can measure precise timing of these function calls could theoretically extract information about secret polynomial coefficients or share values.
+
+**Practical risk assessment:**
+
+- JavaScript runtimes introduce substantial timing noise from JIT compilation, garbage collection, and event-loop scheduling, making fine-grained timing measurements unreliable.
+- Vinz's secret-handling functions are called infrequently (once per DKG phase, once at reconstruction) — not in tight loops where statistical averaging could filter out noise.
+- The attacker would need local or co-located process access with high-resolution timers to mount this attack.
+
+**Why not mitigate in code:**
+
+- `@noble/secp256k1` does not export constant-time modular arithmetic. Its `etc.mod` and `etc.invert` use standard BigInt under the hood.
+- A constant-time implementation would require WASM or a native module, which would break Vinz's pure-JS cross-platform design (browser, Node, React Native, Deno).
+- The cost/benefit does not justify the added complexity and platform constraints for Vinz's expected deployment contexts.
+
+**Recommendation for high-security deployments:** If timing side-channels are a concern for your threat model, run Vinz operations in an isolated process without shared-tenancy timing exposure, or contribute a WASM-backed arithmetic layer.
+
 ### Post-Quantum Considerations
 
 Feldman VSS over secp256k1 is not post-quantum secure. Lattice-based alternatives (e.g., CRYSTALS-Kyber) do not support the homomorphic properties that make VSS verification work. Practical post-quantum threshold schemes remain an active research area. Vinz is designed so the cryptographic primitives are isolated in `helpers.ts` and `@noble/secp256k1`, making future curve/scheme substitution tractable.
