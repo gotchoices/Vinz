@@ -115,6 +115,17 @@ C_k = G · a_k    for k = 0, 1, ..., t-1
 
 These commitments are public. They reveal nothing about the coefficients themselves (discrete log hardness) but allow anyone to verify shares later.
 
+Each participant also attaches a **Schnorr proof-of-knowledge** for the discrete log of `C₀`, their constant-term commitment. This mitigates the **rogue-key attack** (a.k.a. key cancellation) where a malicious participant who posts commitments last could craft their polynomial to cancel others' contributions. The proof is a non-interactive Schnorr identification proof via Fiat-Shamir:
+
+```
+R = G · k                           (random nonce point)
+e = SHA-256(C₀_compressed ‖ R_compressed) mod n
+s = (k - e · a₀) mod n
+proof = { R, s }
+```
+
+Verification checks `G · s + C₀ · e == R`. All proofs are verified in Phase 3 before share verification proceeds.
+
 **Trigger:** `myContribution.commitments` is absent.
 
 ### Phase 2: Post Shares

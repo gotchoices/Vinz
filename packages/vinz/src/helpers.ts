@@ -1,5 +1,6 @@
 import { sha256 } from 'multiformats/hashes/sha2';
-import { utils, CURVE, etc } from '@noble/secp256k1';
+import { ProjectivePoint as Point, utils, CURVE, etc } from '@noble/secp256k1';
+import type { SchnorrPoKProof } from './core-types.js';
 
 export function bigintToBytes(num: bigint, bytes = 32) {
 	const hex = num.toString(16).padStart(bytes * 2, '0');
@@ -30,6 +31,58 @@ export async function hashBytes(...items: Uint8Array[]): Promise<Uint8Array> {
 	});
 	const hashResult = await sha256.digest(concatenated);
 	return hashResult.digest;
+}
+
+// ----- Schnorr Proof-of-Knowledge ----- //
+
+const G = Point.BASE;
+
+/**
+ * Generates a Schnorr proof-of-knowledge for the discrete log of a commitment point.
+ * Proves knowledge of `secret` such that `commitment = G * secret`.
+ * Uses Fiat-Shamir: e = SHA-256(C_0_compressed || R_compressed), s = k - e * secret mod n.
+ */
+export async function generateSchnorrPoK(secret: bigint, commitment: Uint8Array): Promise<SchnorrPoKProof> {
+	const kBytes = utils.randomPrivateKey();
+	const k = utils.normPrivateKeyToScalar(kBytes);
+	const R = G.multiply(k);
+	const rBytes = R.toRawBytes(true);
+
+	const eHash = await hashBytes(commitment, rBytes);
+	const e = bytesToBigint(eHash) % CURVE.n;
+
+	const s = (k - (e * secret) % CURVE.n + CURVE.n * 2n) % CURVE.n;
+
+	return { r: rBytes, s };
+}
+
+/**
+ * Verifies a Schnorr proof-of-knowledge for the discrete log of a commitment point.
+ * Checks: G * s + C_0 * e == R
+ */
+export async function verifySchnorrPoK(commitment: Uint8Array, proof: SchnorrPoKProof): Promise<boolean> {
+	try {
+		const C0 = Point.fromHex(commitment);
+		C0.assertValidity();
+		const R = Point.fromHex(proof.r);
+		R.assertValidity();
+
+		const eHash = await hashBytes(commitment, proof.r);
+		const e = bytesToBigint(eHash) % CURVE.n;
+
+		if (e === 0n) return false; // Degenerate challenge
+
+		// G * s + C_0 * e should equal R
+		let check: Point;
+		if (proof.s === 0n) {
+			check = C0.multiply(e);
+		} else {
+			check = G.multiply(proof.s).add(C0.multiply(e));
+		}
+		return check.equals(R);
+	} catch {
+		return false;
+	}
 }
 
 // ----- SECP256k1 & Polynomial Helpers ----- //

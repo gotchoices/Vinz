@@ -80,9 +80,9 @@ Participants interact with a shared state view (`DKGStateView`). In each round, 
 
 **Phases managed by `computeKeyholderUpdate`:**
 
-*   **PostCommitments:** Generates a secret polynomial and public commitments (`G*coeff`).
+*   **PostCommitments:** Generates a secret polynomial and public commitments (`G*coeff`), plus a Schnorr proof-of-knowledge on `C₀` to mitigate rogue-key attacks.
 *   **PostShares:** Calculates shares `P_i(j)` for each participant `j` and encrypts each to the recipient's public key using per-share ECIES.
-*   **VerifyShares:** Checks session binding (termsHash), decrypts each received share using the participant's share decryption key, and verifies against sender commitments using the VSS equation. If successful, computes the final private share `S_j = sum(P_i(j))`.
+*   **VerifyShares:** Verifies all Schnorr PoK proofs, checks session binding (termsHash), decrypts each received share using the participant's share decryption key, and verifies against sender commitments using the VSS equation. If successful, computes the final private share `S_j = sum(P_i(j))`.
 
 **3. Public Key Calculation:**
 

@@ -4,7 +4,7 @@ import type { DKGStateView } from './dkg-state.js';
 import type { KeyholderCommitments, EncryptedShare, FinalShareData } from './core-types.js';
 import { DKGActionType } from './dkg-actions.js';
 import type { DeterminedAction, CommitmentsUpdate, SharesUpdate, VerificationUpdate, PostCommitmentsPayload, PostSharesPayload, VerifySharesPayload, RevealSharePayload, RevealShareUpdate } from './dkg-actions.js';
-import { evaluatePolynomial } from './helpers.js';
+import { evaluatePolynomial, generateSchnorrPoK, verifySchnorrPoK } from './helpers.js';
 import { encryptShare, decryptShare } from './share-crypto.js';
 
 const G = Point.BASE;
@@ -234,11 +234,13 @@ export async function computeKeyholderUpdate(
 				}
 				nextPrivateState.polynomial = poly;
 				const commitmentsBytes = poly.map(coeff => G.multiply(coeff).toRawBytes(true));
+				const pokProof = await generateSchnorrPoK(poly[0]!, commitmentsBytes[0]!);
 				const payload: PostCommitmentsPayload = {
 					commitments: {
 						id: nextPrivateState.id,
 						idNum: nextPrivateState.idNum,
-						commitments: commitmentsBytes
+						commitments: commitmentsBytes,
+						pokProof,
 					}
 				};
 				const publicUpdate: CommitmentsUpdate = { type: DKGActionType.PostCommitments, participantId: nextPrivateState.id, payload };
@@ -295,8 +297,30 @@ export async function computeKeyholderUpdate(
 				}
 				let allValid = true;
 				let failureReason: string | undefined = undefined;
+
+				// Verify Schnorr PoK proofs on all senders' C_0 commitments
+				for (const pid of deal.terms.participantIds) {
+					const senderCommitments = allCommitments[pid]?.commitments;
+					if (!senderCommitments) {
+						allValid = false;
+						failureReason = `Missing commitments from sender ${pid}`;
+						break;
+					}
+					if (!senderCommitments.pokProof) {
+						allValid = false;
+						failureReason = `Missing proof-of-knowledge from sender ${pid}`;
+						break;
+					}
+					const pokValid = await verifySchnorrPoK(senderCommitments.commitments[0]!, senderCommitments.pokProof);
+					if (!pokValid) {
+						allValid = false;
+						failureReason = `Invalid proof-of-knowledge from sender ${pid}`;
+						break;
+					}
+				}
+
 				const verifiedMap = new Map<string, bigint>();
-				for (const receivedShare of sharesForMe) {
+				for (const receivedShare of (allValid ? sharesForMe : [])) {
 					const senderCommitments = allCommitments[receivedShare.sourceId]?.commitments;
 					if (!senderCommitments) {
 						allValid = false;

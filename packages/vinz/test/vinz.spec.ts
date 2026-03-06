@@ -14,9 +14,9 @@ import type {
 	CommonDKGState, CommitmentsUpdate, SharesUpdate, VerificationUpdate, RevealShareUpdate,
 	KeyholderPrivateState, ComputationResult, DKGDeal, DKGParticipant, GenDKGTermsResult,
 	PostCommitmentsPayload, PostSharesPayload, VerifySharesPayload,
-	EncryptedShare, RevealedShare
+	EncryptedShare, RevealedShare, SchnorrPoKProof
 } from '../src/index.js';
-import { bigintToBytes, evaluatePolynomial, lagrangeInterpolateAtZero } from '../src/helpers.js';
+import { bigintToBytes, evaluatePolynomial, lagrangeInterpolateAtZero, generateSchnorrPoK, verifySchnorrPoK } from '../src/helpers.js';
 
 // --- Test State Management Helpers (Adapted from Simulation) ---
 
@@ -1322,6 +1322,171 @@ describe('Vinz DKG', () => {
 			for (const share of payload.shares) {
 				expect(share.encryptedShare).to.be.instanceOf(Uint8Array).with.lengthOf(81);
 			}
+		});
+	});
+
+	describe('Schnorr Proof-of-Knowledge (Rogue Key Mitigation)', () => {
+		it('should include pokProof in PostCommitments payload', async () => {
+			const { deal, sharePrivateKeys } = await genDKGTerms(3, 2);
+			const id = deal.terms.participantIds[0]!;
+			const ps = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
+			const sharedState = createEmptyDKGState(deal);
+			const stateView = createDKGStateView(deal, sharedState);
+
+			const res = await computeKeyholderUpdate(ps, deal, stateView);
+			expect(res.publicUpdate?.type).to.equal(DKGActionType.PostCommitments);
+			const payload = res.publicUpdate?.payload as PostCommitmentsPayload;
+			const proof = payload.commitments.pokProof;
+			expect(proof).to.exist;
+			expect(proof.r).to.be.instanceOf(Uint8Array).with.lengthOf(33);
+			expect(proof.s).to.be.a('bigint');
+
+			// Verify the proof is valid
+			const valid = await verifySchnorrPoK(payload.commitments.commitments[0]!, proof);
+			expect(valid).to.be.true;
+		});
+
+		it('should reject commitments with invalid pokProof (tampered s)', async () => {
+			const { deal, sharePrivateKeys } = await genDKGTerms(3, 2);
+			const privateStates: Record<string, KeyholderPrivateState> = {};
+			deal.terms.participantIds.forEach(id => {
+				privateStates[id] = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
+			});
+			let sharedState = createEmptyDKGState(deal);
+
+			// Phase 1: Commitments
+			const commitUpdates: any[] = [];
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				commitUpdates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			// Tamper with first participant's proof before applying
+			const tamperedUpdate = commitUpdates[0] as CommitmentsUpdate;
+			tamperedUpdate.payload.commitments.pokProof.s += 1n;
+			sharedState = applyDKGUpdates(sharedState, commitUpdates);
+
+			// Phase 2: Shares
+			const shareUpdates: any[] = [];
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				shareUpdates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			sharedState = applyDKGUpdates(sharedState, shareUpdates);
+
+			// Phase 3: Verification — should fail due to invalid PoK
+			const verifierId = deal.terms.participantIds[1]!;
+			const stateView = createDKGStateView(deal, sharedState);
+			const res = await computeKeyholderUpdate(privateStates[verifierId]!, deal, stateView);
+			expect(res.publicUpdate?.type).to.equal(DKGActionType.VerifyShares);
+			const vPayload = res.publicUpdate?.payload as VerifySharesPayload;
+			expect(vPayload.verified).to.be.false;
+			expect(vPayload.reason).to.contain('Invalid proof-of-knowledge');
+			expect(vPayload.reason).to.contain(deal.terms.participantIds[0]!);
+		});
+
+		it('should reject commitments with missing pokProof', async () => {
+			const { deal, sharePrivateKeys } = await genDKGTerms(3, 2);
+			const privateStates: Record<string, KeyholderPrivateState> = {};
+			deal.terms.participantIds.forEach(id => {
+				privateStates[id] = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
+			});
+			let sharedState = createEmptyDKGState(deal);
+
+			// Phase 1: Commitments
+			const commitUpdates: any[] = [];
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				commitUpdates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			// Delete first participant's proof
+			const tamperedUpdate = commitUpdates[0] as CommitmentsUpdate;
+			// @ts-expect-error Deliberately removing required field for test
+			delete tamperedUpdate.payload.commitments.pokProof;
+			sharedState = applyDKGUpdates(sharedState, commitUpdates);
+
+			// Phase 2: Shares
+			const shareUpdates: any[] = [];
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				shareUpdates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			sharedState = applyDKGUpdates(sharedState, shareUpdates);
+
+			// Phase 3: Verification — should fail due to missing PoK
+			const verifierId = deal.terms.participantIds[1]!;
+			const stateView = createDKGStateView(deal, sharedState);
+			const res = await computeKeyholderUpdate(privateStates[verifierId]!, deal, stateView);
+			const vPayload = res.publicUpdate?.payload as VerifySharesPayload;
+			expect(vPayload.verified).to.be.false;
+			expect(vPayload.reason).to.contain('Missing proof-of-knowledge');
+		});
+
+		it('should reject pokProof swapped from another participant', async () => {
+			const { deal, sharePrivateKeys } = await genDKGTerms(3, 2);
+			const privateStates: Record<string, KeyholderPrivateState> = {};
+			deal.terms.participantIds.forEach(id => {
+				privateStates[id] = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
+			});
+			let sharedState = createEmptyDKGState(deal);
+
+			// Phase 1: Commitments
+			const commitUpdates: any[] = [];
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				commitUpdates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			// Swap proofs between participant 0 and 1
+			const u0 = commitUpdates[0] as CommitmentsUpdate;
+			const u1 = commitUpdates[1] as CommitmentsUpdate;
+			const tempProof = u0.payload.commitments.pokProof;
+			u0.payload.commitments.pokProof = u1.payload.commitments.pokProof;
+			u1.payload.commitments.pokProof = tempProof;
+			sharedState = applyDKGUpdates(sharedState, commitUpdates);
+
+			// Phase 2: Shares
+			const shareUpdates: any[] = [];
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				shareUpdates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			sharedState = applyDKGUpdates(sharedState, shareUpdates);
+
+			// Phase 3: Verification — should fail due to wrong proof
+			const verifierId = deal.terms.participantIds[2]!;
+			const stateView = createDKGStateView(deal, sharedState);
+			const res = await computeKeyholderUpdate(privateStates[verifierId]!, deal, stateView);
+			const vPayload = res.publicUpdate?.payload as VerifySharesPayload;
+			expect(vPayload.verified).to.be.false;
+			expect(vPayload.reason).to.contain('Invalid proof-of-knowledge');
+		});
+
+		it('should generate and verify PoK helper functions directly', async () => {
+			const secret = utils.normPrivateKeyToScalar(utils.randomPrivateKey());
+			const commitment = Point.fromPrivateKey(utils.randomPrivateKey()).toRawBytes(true);
+			const realCommitment = Point.BASE.multiply(secret).toRawBytes(true);
+
+			// Valid proof
+			const proof = await generateSchnorrPoK(secret, realCommitment);
+			expect(await verifySchnorrPoK(realCommitment, proof)).to.be.true;
+
+			// Wrong commitment
+			expect(await verifySchnorrPoK(commitment, proof)).to.be.false;
+
+			// Tampered s
+			const badProof: SchnorrPoKProof = { r: proof.r, s: proof.s + 1n };
+			expect(await verifySchnorrPoK(realCommitment, badProof)).to.be.false;
 		});
 	});
 });

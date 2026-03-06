@@ -3,11 +3,18 @@ export type { DKGTerms } from './dkg-terms.js';
 
 // Types previously defined within threshold.ts or dkg-state.ts
 
+/** Schnorr proof-of-knowledge of the discrete log of C_0 */
+export type SchnorrPoKProof = {
+	r: Uint8Array;  // R = G*k, compressed point (33 bytes)
+	s: bigint;      // s = k - e*a_0 mod n
+};
+
 /** Public commitments made by a keyholder */
 export type KeyholderCommitments = {
 	id: string;
 	idNum: bigint;
 	commitments: Uint8Array[]; // [G*c0, G*c1, ..., G*ct-1]
+	pokProof: SchnorrPoKProof; // Proof of knowledge of a_0
 };
 
 /** Represents a share P_i(j) sent from keyholder i to keyholder j */
