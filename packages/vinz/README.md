@@ -60,17 +60,17 @@ The process involves several phases managed by an external coordinator or state 
 
 **1. Initialization:**
 
-*   Define the DKG parameters (total participants `n`, threshold `t`).
-*   Generate the `DKGIdentifier` (which contains the `DKGTerms` and `termsHash`) using `createDKGTerms(n, t)`.
-*   Each participant initializes their private state using `initializeKeyholderPrivateState(myId, dkgIdentifier)`.
-*   Initialize the shared public state (contributions, verifications, common state) using helpers like `initParticipantContributionState`, `initParticipantVerificationState`, `initCommonDKGState` (passing the `termsHash` from the `dkgIdentifier`).
+*   Define the DKG parameters (threshold `t`, participant list with share encryption public keys).
+*   Generate the `DKGDeal` (which contains the `DKGTerms` and `termsHash`) using `createDKGTerms(threshold, participants)` where each participant provides an id and a compressed secp256k1 public key for share encryption.
+*   Each participant initializes their private state using `initializeKeyholderPrivateState(myId, deal, shareDecryptionKey)` where `shareDecryptionKey` is the private key matching their registered public key.
+*   Initialize the shared public state (contributions, verifications, common state) using helpers like `initParticipantContributionState`, `initParticipantVerificationState`, `initCommonDKGState` (passing the `termsHash` from the `deal`).
 
 **2. State Progression (Loop):**
 
 Participants interact with a shared state view (`DKGStateView`). In each round, a participant:
 
-*   (Optional) Calls `determineKeyholderAction(myId, dkgIdentifier, stateView)` to see what action is needed.
-*   Calls `computeKeyholderUpdate(currentPrivateState, dkgIdentifier, stateView)` to perform the necessary computation for the next step.
+*   (Optional) Calls `determineKeyholderAction(myId, deal, stateView)` to see what action is needed.
+*   Calls `await computeKeyholderUpdate(currentPrivateState, deal, stateView)` to perform the necessary computation for the next step (async due to ECIES encryption/decryption).
     *   This returns a `ComputationResult` containing:
         *   `publicUpdate`: Data to be broadcast and applied to the shared state.
         *   `nextPrivateState`: The updated private state for the participant.
@@ -81,12 +81,12 @@ Participants interact with a shared state view (`DKGStateView`). In each round, 
 **Phases managed by `computeKeyholderUpdate`:**
 
 *   **PostCommitments:** Generates a secret polynomial and public commitments (`G*coeff`), plus a Schnorr proof-of-knowledge on `C₀` to mitigate rogue-key attacks.
-*   **PostShares:** Calculates shares `P_i(j)` for each participant `j` and encrypts each to the recipient's public key using per-share ECIES.
+*   **PostShares:** Calculates shares `P_i(j)` for each participant `j` and encrypts each to the recipient's secp256k1 public key using per-share ECIES (ephemeral key + ChaCha20-Poly1305 AEAD, 81-byte ciphertext).
 *   **VerifyShares:** Verifies all Schnorr PoK proofs, checks session binding (termsHash), decrypts each received share using the participant's share decryption key, and verifies against sender commitments using the VSS equation. If successful, computes the final private share `S_j = sum(P_i(j))`.
 
 **3. Public Key Calculation:**
 
-*   Once enough participants (`>= t`) have successfully completed verification, anyone can calculate the composite public key using `calculateCompositePublicKey(stateView)`. The `stateView` includes the necessary `DKGIdentifier`.
+*   Once enough participants (`>= t`) have successfully completed verification, anyone can calculate the composite public key using `calculateCompositePublicKey(stateView)`. The `stateView` includes the necessary `DKGDeal`.
 
 **4. Threshold Decryption (Example Usage):**
 
@@ -95,12 +95,12 @@ Participants interact with a shared state view (`DKGStateView`). In each round, 
     *   Each revealing participant calls `computeRevealShareUpdate(currentPrivateState)`.
     *   This returns a `RevealComputationResult` with a `publicUpdate` containing their `FinalShareData`.
     *   These reveal updates are applied to the `commonState.revealedSharesForDecryption` in the shared state.
-*   **Reconstruction:** Collect revealed shares. Reconstruct the private key using `reconstructPrivateKey(revealedShares, dkgIdentifier.terms.threshold)`.
+*   **Reconstruction:** Collect revealed shares. Reconstruct the private key using `reconstructPrivateKey(revealedShares, deal.terms.threshold)`.
 *   **Decryption:** Decrypt the data using `decryptDataWithReconstructedKey(encryptedData, reconstructedPrivateKey)`.
 
 ## Key Functions
 
-*   `createDKGTerms`: Setup DKG parameters and return `DKGIdentifier`.
+*   `createDKGTerms`: Setup DKG parameters and return `DKGDeal`.
 *   `initializeKeyholderPrivateState`: Create initial private state.
 *   `determineKeyholderAction`: Check the next required action.
 *   `computeKeyholderUpdate`: Perform the core DKG computation step.
@@ -112,9 +112,9 @@ Participants interact with a shared state view (`DKGStateView`). In each round, 
 
 ## Key Types
 
-*   `DKGIdentifier`: Contains `terms` and `termsHash`.
-*   `DKGTerms`: Defines `n`, `threshold`, `participantIds`, `participantPublicKeys`.
-*   `DKGStateView`: Read-only view of the full public state, includes `DKGIdentifier`.
+*   `DKGDeal`: Contains `terms` and `termsHash`.
+*   `DKGTerms`: Defines `threshold`, `participantIds`, `participantPublicKeys`.
+*   `DKGStateView`: Read-only view of the full public state, includes `DKGDeal`.
 *   `KeyholderPrivateState`: Private state managed by the caller for each participant.
 *   `ComputationResult`: Return type for `computeKeyholderUpdate`.
 *   `RevealComputationResult`: Return type for `computeRevealShareUpdate`.
