@@ -318,6 +318,7 @@ Vinz does not use exceptions for control flow. The error model varies by severit
 | **Verification failure** | `publicUpdate.payload.verified = false` with `reason` | Share doesn't match commitment |
 | **Precondition not met** | `publicUpdate: null`, state unchanged, `reason` returned | Waiting for all shares |
 | **Invalid input** | Thrown `Error` | Invalid threshold, empty participant list, bad private key |
+| **Warning** | `console.warn` | `threshold=1` — any single participant can reconstruct the secret |
 
 Once a keyholder enters an error state (`error !== null`), all subsequent calls return immediately with no update. The error is terminal for that participant in that DKG session.
 

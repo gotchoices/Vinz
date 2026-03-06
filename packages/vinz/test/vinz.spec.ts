@@ -240,6 +240,34 @@ describe('Vinz DKG', () => {
 			await expect(createDKGTerms(1, participants)).to.be.rejectedWith('Invalid public key');
 		});
 
+		it('should warn when threshold=1', async () => {
+			const participants = await makeParticipants(['a', 'b', 'c']);
+			const original = console.warn;
+			const warnings: string[] = [];
+			console.warn = (...args: unknown[]) => { warnings.push(String(args[0])); };
+			try {
+				const deal = await createDKGTerms(1, participants);
+				expect(deal.terms.threshold).to.equal(1);
+				expect(warnings).to.have.lengthOf(1);
+				expect(warnings[0]).to.match(/threshold.*1/i);
+			} finally {
+				console.warn = original;
+			}
+		});
+
+		it('should not warn when threshold > 1', async () => {
+			const participants = await makeParticipants(['a', 'b', 'c']);
+			const original = console.warn;
+			const warnings: string[] = [];
+			console.warn = (...args: unknown[]) => { warnings.push(String(args[0])); };
+			try {
+				await createDKGTerms(2, participants);
+				expect(warnings).to.have.lengthOf(0);
+			} finally {
+				console.warn = original;
+			}
+		});
+
 		it('should produce different hash when public keys differ', async () => {
 			const participants1 = await makeParticipants(['a', 'b']);
 			const participants2 = await makeParticipants(['a', 'b']);

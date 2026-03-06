@@ -88,6 +88,9 @@ export async function createDKGTerms(threshold: number, participants: DKGPartici
 	if (threshold > uniqueParticipants.length || threshold < 1) {
 		throw new Error("Invalid threshold: must be 1 <= threshold <= n");
 	}
+	if (threshold === 1) {
+		console.warn('Vinz: threshold=1 provides no threshold security — any single participant can reconstruct the secret.');
+	}
 
 	// Validate public keys
 	const participantIds: string[] = [];
