@@ -248,6 +248,7 @@ export function computeKeyholderUpdate(
 					shares.push({
 						sourceId: nextPrivateState.id,
 						targetId: targetId,
+						termsHash: deal.termsHash,
 						encryptedShare: shareValue
 					});
 				}
@@ -281,6 +282,11 @@ export function computeKeyholderUpdate(
 					if (!senderCommitments) {
 						allValid = false;
 						failureReason = `Missing commitments from sender ${receivedShare.sourceId}`;
+						break;
+					}
+					if (receivedShare.termsHash !== deal.termsHash) {
+						allValid = false;
+						failureReason = `Session binding mismatch from sender ${receivedShare.sourceId}`;
 						break;
 					}
 					const failure = verifyReceivedShare(nextPrivateState.idNum, receivedShare, senderCommitments);

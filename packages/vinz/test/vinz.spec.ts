@@ -291,6 +291,7 @@ describe('Vinz DKG', () => {
 			payload?.shares.forEach((share, i) => {
 				expect(share.sourceId).to.equal(p0_state.id);
 				expect(share.targetId).to.equal(deal_3_2.terms.participantIds[i]);
+				expect(share.termsHash).to.equal(deal_3_2.termsHash);
 				expect(share.encryptedShare).to.be.a('bigint');
 				// Verify the share value against the polynomial
 				const expectedShare = evaluatePolynomial(p0_state.polynomial!, BigInt(i + 1));
@@ -435,6 +436,52 @@ describe('Vinz DKG', () => {
 			expect(result.nextPrivateState?.verifiedReceivedShares).to.be.null;
 			expect(result.nextPrivateState?.computedFinalShare).to.be.null;
 			expect(result.nextPrivateState?.error).to.be.null; // Verification failure is not a keyholder error state
+		});
+
+		it('should reject shares with mismatched termsHash (session binding)', () => {
+			// Run commitment phase
+			let currentStates = [p0_state, p1_state, p2_state];
+			let updates: any[] = [];
+			currentStates.forEach((state, i) => {
+				const res = computeKeyholderUpdate(state, deal_3_2, initialStateView);
+				updates.push(res.publicUpdate);
+				currentStates[i] = res.nextPrivateState!;
+			});
+			sharedState = applyDKGUpdates(sharedState, updates);
+			const stateViewCommitments = createDKGStateView(deal_3_2, sharedState);
+			updates = [];
+			// Post shares, but p1 posts shares with a wrong termsHash
+			currentStates.forEach((state, i) => {
+				const res = computeKeyholderUpdate(state, deal_3_2, stateViewCommitments);
+				if (i === 1) {
+					const currentPayload = res.publicUpdate!.payload as PostSharesPayload;
+					const badShares = currentPayload.shares.map((s: EncryptedShare) => ({
+						...s, termsHash: 'wrong-session-hash'
+					}));
+					updates.push({ ...res.publicUpdate!, payload: { shares: badShares } });
+				} else {
+					updates.push(res.publicUpdate);
+				}
+				if (res.nextPrivateState) {
+					currentStates[i] = res.nextPrivateState;
+				}
+			});
+			sharedState = applyDKGUpdates(sharedState, updates);
+			const stateViewBadSession = createDKGStateView(deal_3_2, sharedState);
+
+			// Compute verification for p0 — should fail on session binding before commitment check
+			const result = computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewBadSession);
+
+			expect(result.publicUpdate).to.exist;
+			expect(result.publicUpdate?.type).to.equal(DKGActionType.VerifyShares);
+			const payload = result.publicUpdate?.payload as VerifySharesPayload;
+			expect(payload?.verified).to.be.false;
+			expect(payload?.reason).to.contain('Session binding mismatch').and.contain(currentStates[1]!.id);
+
+			expect(result.nextPrivateState).to.exist;
+			expect(result.nextPrivateState?.verifiedReceivedShares).to.be.null;
+			expect(result.nextPrivateState?.computedFinalShare).to.be.null;
+			expect(result.nextPrivateState?.error).to.be.null;
 		});
 
 		it('should determine NoAction after successful verification', () => {

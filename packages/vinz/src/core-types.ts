@@ -14,6 +14,7 @@ export type KeyholderCommitments = {
 export type EncryptedShare = {
 	sourceId: string;
 	targetId: string;
+	termsHash: string; // Binds share to a specific DKG session
 	encryptedShare: bigint; // Simulate encryption
 };
 
