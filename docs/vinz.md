@@ -287,7 +287,7 @@ index.ts (barrel)
   ├── dkg-actions.ts ◄── core-types
   ├── dkg-state.ts ◄──── dkg-terms, core-types
   ├── dkg-keyholder.ts ◄ dkg-terms, dkg-state, dkg-actions, core-types, helpers, share-crypto
-  └── threshold.ts ◄──── dkg-state, core-types, helpers
+  └── threshold.ts ◄──── dkg-state, core-types, helpers, @noble/secp256k1, @noble/ciphers, uint8arrays
 ```
 
 `dkg-keyholder` is the most connected module — it orchestrates the protocol. `share-crypto` handles per-share ECIES encryption/decryption. `threshold` is independent of the keyholder logic; it only needs the final state and the math primitives.
