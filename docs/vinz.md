@@ -1,0 +1,311 @@
+### Vinz
+
+> Vinz Clortho — The Keymaster.
+> Threshold cryptography over secp256k1, built on Feldman's Verifiable Secret Sharing.
+
+Published as `@gotchoices/vinz`. Part of the Optimystic / Sereus ecosystem.
+
+---
+
+## Design Philosophy
+
+Vinz is a **stateless, pure-functional** library. Every function takes state in and returns new state out — no side effects, no internal mutation, no singletons. The caller owns all storage and transport concerns. This makes Vinz embeddable in any architecture: a centralized server orchestrating participants, a peer-to-peer mesh, a blockchain smart contract, or a browser tab.
+
+The library decomposes into six modules, each with a single responsibility:
+
+| Module | Role |
+|---|---|
+| `core-types` | Shared value types (commitments, shares, revealed shares) |
+| `dkg-terms` | DKG parameter creation and deterministic hashing |
+| `dkg-state` | Public state interfaces and initialization helpers |
+| `dkg-actions` | Action/update discriminated unions for the protocol state machine |
+| `dkg-keyholder` | Per-participant DKG computation (the core algorithm) |
+| `threshold` | Post-DKG operations: encryption, reconstruction, decryption |
+
+---
+
+## State Architecture
+
+Vinz separates state into three tiers, each with distinct ownership and visibility:
+
+### DKGDeal (Immutable Parameters)
+
+Created once via `createDKGTerms`. Contains the participant list, threshold, and a deterministic SHA-256 hash of those parameters. The hash acts as a session identifier — every piece of state references it for consistency checks.
+
+```
+DKGDeal
+├── terms: DKGTerms { threshold, participantIds[] }
+└── termsHash: string (base64url of SHA-256)
+```
+
+### Public State (DKGStateView)
+
+A read-only aggregate that the caller assembles from whatever storage layer they use. Each participant reads this view; the library never writes to it directly. Instead, functions return `publicUpdate` objects that the caller applies.
+
+```
+DKGStateView
+├── deal: DKGDeal
+├── participantContributions: Record<id, ParticipantContributionState>
+│   ├── commitments?: KeyholderCommitments    ← Phase 1 output
+│   └── distributedShares?: EncryptedShare[]  ← Phase 2 output
+├── participantVerifications: Record<id, ParticipantVerificationState>
+│   ├── verified?: boolean                    ← Phase 3 output
+│   └── reason?: string
+└── commonState: CommonDKGState
+    ├── compositePublicKey?: Uint8Array        ← Phase 4 output
+    └── revealedSharesForDecryption: Record<id, RevealedShare>
+```
+
+### Private State (KeyholderPrivateState)
+
+Each participant holds their own private state, opaque to others. The caller is responsible for secure storage.
+
+```
+KeyholderPrivateState
+├── id: string                              (user-provided identifier)
+├── idNum: bigint                           (1-based index, derived from sorted position)
+├── termsHash: string                       (consistency anchor)
+├── polynomial: bigint[] | null             (secret coefficients, set in Phase 1)
+├── verifiedReceivedShares: Map | null      (sourceId → share value, set in Phase 3)
+├── computedFinalShare: FinalShareData | null (S_j, set in Phase 3)
+└── error: string | null                    (fatal error sentinel)
+```
+
+### State Flow
+
+Every round follows the same pattern:
+
+```
+Caller provides:  privateState + DKGStateView + DKGDeal
+                         │
+                         ▼
+              computeKeyholderUpdate()
+                         │
+                         ▼
+Function returns: { publicUpdate, nextPrivateState, reason }
+                         │
+              ┌──────────┴──────────┐
+              ▼                     ▼
+    Caller broadcasts         Caller stores
+    publicUpdate to           nextPrivateState
+    shared state              securely
+```
+
+The library never reaches into shared state to write. It never persists private state. It computes and returns — the caller does everything else.
+
+---
+
+## Protocol Phases
+
+The DKG protocol proceeds through three mandatory phases per participant, a global fourth phase, and an optional post-DKG reveal/reconstruct flow.
+
+### Phase 1: Post Commitments
+
+Each participant generates a random polynomial of degree `t-1` over the secp256k1 scalar field. The constant term `a₀` is their secret contribution to the eventual shared private key.
+
+They publish **commitments** — the polynomial coefficients multiplied by the curve generator:
+
+```
+C_k = G · a_k    for k = 0, 1, ..., t-1
+```
+
+These commitments are public. They reveal nothing about the coefficients themselves (discrete log hardness) but allow anyone to verify shares later.
+
+**Trigger:** `myContribution.commitments` is absent.
+
+### Phase 2: Post Shares
+
+Once all participants have posted commitments, each participant evaluates their polynomial at every other participant's index:
+
+```
+s_ij = P_i(j) mod n    for each participant j
+```
+
+These shares are posted publicly. (The current implementation simulates encryption — the transport layer is expected to provide confidentiality.)
+
+**Trigger:** All commitments present, own shares not yet posted.
+
+### Phase 3: Verify Shares
+
+Once all shares are posted, each participant verifies every share they received. For share `s_ij` from participant `i`, recipient `j` checks:
+
+```
+G · s_ij  =?=  Σ_{k=0}^{t-1} C_{ik} · j^k
+```
+
+This works because of the homomorphic property of elliptic curve scalar multiplication. If the equation holds, the share is consistent with the published commitments. If any share fails, the participant records verification failure.
+
+On success, the participant computes their **final share**:
+
+```
+S_j = Σ_i s_ij  mod n
+```
+
+This is the participant's piece of the shared secret. No single participant knows the full secret `P(0) = Σ_i a_{i,0}`.
+
+**Trigger:** All shares present, own verification not yet recorded.
+
+### Phase 4: Composite Public Key
+
+A global operation — any observer with access to the state view can compute the composite public key by summing the constant-term commitments:
+
+```
+PK = Σ_i C_{i,0} = G · Σ_i a_{i,0} = G · P(0)
+```
+
+This is the public key corresponding to the shared secret that no single participant holds.
+
+**Invoked directly** via `calculateCompositePublicKey(stateView)` — not part of the per-participant state machine.
+
+### Post-DKG: Reveal and Reconstruct
+
+When decryption is needed, at least `t` participants reveal their final shares via `computeRevealShareUpdate`. The shared secret is then reconstructed using Lagrange interpolation at zero:
+
+```
+P(0) = Σ_i S_i · L_i(0)
+
+where L_i(0) = Π_{j≠i} (-x_j) / (x_i - x_j)  mod n
+```
+
+The reconstructed value is the private key corresponding to `PK`.
+
+---
+
+## Encryption Scheme
+
+Vinz implements ECIES-style (Elliptic Curve Integrated Encryption Scheme) threshold encryption:
+
+### Encrypt
+
+1. Generate an ephemeral keypair `(e, E = G·e)`
+2. Compute shared point `S = PK · e` (ECDH with composite public key)
+3. Derive encryption key `K = SHA-256(S_compressed)`
+4. XOR the message with `K` (repeating as needed)
+5. Output `E_compressed ‖ ciphertext`
+
+### Decrypt
+
+1. Reconstruct the private key `sk` from `t` revealed shares (Lagrange interpolation)
+2. Parse ephemeral public key `E` from the first 33 bytes
+3. Compute shared point `S = E · sk`
+4. Derive decryption key `K = SHA-256(S_compressed)`
+5. XOR the ciphertext with `K` to recover plaintext
+
+The security relies on the ECDH assumption: without `sk`, an attacker cannot compute `S` from `E` and `PK` alone.
+
+---
+
+## Cryptographic Foundation
+
+### Curve: secp256k1
+
+- **Field:** `y² = x³ + 7` over `F_p`
+- **Order (n):** `0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141`
+- **Generator (G):** Standard base point
+- **Library:** `@noble/secp256k1` (audited, pure JS, no native dependencies)
+
+### Hash: SHA-256
+
+- **Library:** `multiformats/hashes/sha2`
+- **Usage:** Terms hashing (deterministic session IDs), ECIES key derivation
+
+### Why Feldman VSS
+
+Feldman VSS provides three properties that basic Shamir's Secret Sharing lacks:
+
+1. **Verifiability** — participants can detect malicious shares without revealing the secret
+2. **Composite public key** — the scheme naturally yields a public key for the shared secret
+3. **No trusted dealer** — every participant contributes; the secret emerges from their combined polynomials
+
+### Post-Quantum Considerations
+
+Feldman VSS over secp256k1 is not post-quantum secure. Lattice-based alternatives (e.g., CRYSTALS-Kyber) do not support the homomorphic properties that make VSS verification work. Practical post-quantum threshold schemes remain an active research area. Vinz is designed so the cryptographic primitives are isolated in `helpers.ts` and `@noble/secp256k1`, making future curve/scheme substitution tractable.
+
+---
+
+## Module Dependency Graph
+
+```
+index.ts (barrel)
+  ├── core-types.ts ◄──────────────── leaf (no imports)
+  ├── helpers.ts ◄─────────────────── leaf (@noble/secp256k1, multiformats)
+  ├── dkg-terms.ts ◄──── helpers
+  ├── dkg-actions.ts ◄── core-types
+  ├── dkg-state.ts ◄──── dkg-terms, core-types
+  ├── dkg-keyholder.ts ◄ dkg-terms, dkg-state, dkg-actions, core-types, helpers
+  └── threshold.ts ◄──── dkg-state, core-types, helpers
+```
+
+`dkg-keyholder` is the most connected module — it orchestrates the protocol. `threshold` is independent of the keyholder logic; it only needs the final state and the math primitives.
+
+---
+
+## Cross-Platform Design
+
+Vinz has no Node.js-specific dependencies. All cryptographic operations use:
+
+- `@noble/secp256k1` — pure JavaScript, works in browsers, Node, React Native, Deno
+- `multiformats` — universal codec library
+- `uint8arrays` — platform-agnostic byte manipulation
+- `TextEncoder`/`TextDecoder` — available in all modern runtimes
+
+No `Buffer`, no `crypto` module, no filesystem access, no network calls.
+
+---
+
+## Error Handling
+
+Vinz does not use exceptions for control flow. The error model varies by severity:
+
+| Severity | Mechanism | Example |
+|---|---|---|
+| **Fatal** | `KeyholderPrivateState.error` set, `nextPrivateState` returned as `null` | Terms hash mismatch, participant not in terms |
+| **Verification failure** | `publicUpdate.payload.verified = false` with `reason` | Share doesn't match commitment |
+| **Precondition not met** | `publicUpdate: null`, state unchanged, `reason` returned | Waiting for all shares |
+| **Invalid input** | Thrown `Error` | Invalid threshold, empty participant list, bad private key |
+
+Once a keyholder enters an error state (`error !== null`), all subsequent calls return immediately with no update. The error is terminal for that participant in that DKG session.
+
+---
+
+## API Summary
+
+### Setup
+
+| Function | Purpose |
+|---|---|
+| `createDKGTerms(threshold, ids)` | Create a sealed deal from participant IDs |
+| `genDKGTerms(n, threshold)` | Generate a deal with auto-numbered participants |
+| `initializeKeyholderPrivateState(id, deal)` | Create initial private state for a participant |
+| `initParticipantContributionState(hash, id)` | Initialize empty contribution state |
+| `initParticipantVerificationState(hash, id)` | Initialize empty verification state |
+| `initCommonDKGState(hash)` | Initialize empty common state |
+
+### DKG Protocol
+
+| Function | Purpose |
+|---|---|
+| `determineKeyholderAction(id, deal, view)` | Inspect state, return what action is needed |
+| `computeKeyholderUpdate(private, deal, view)` | Execute the next protocol step |
+
+### Post-DKG
+
+| Function | Purpose |
+|---|---|
+| `calculateCompositePublicKey(view)` | Sum commitments to derive the shared public key |
+| `computeRevealShareUpdate(private)` | Prepare a participant's share for revelation |
+| `getFinalShareData(private)` | Extract computed final share from private state |
+| `getSharesForReveal(shares, ids, threshold)` | Format shares for reconstruction |
+| `reconstructPrivateKey(shares, threshold)` | Lagrange interpolation to recover the secret |
+| `encryptData(message, pubkey)` | ECIES encryption with composite public key |
+| `decryptDataWithReconstructedKey(data, privkey)` | ECIES decryption with reconstructed key |
+
+### Helpers (also exported)
+
+| Function | Purpose |
+|---|---|
+| `bigintToBytes(num, bytes?)` | Fixed-size big-endian serialization |
+| `hashBytes(...items)` | SHA-256 of concatenated byte arrays |
+| `ensureValidPrivateKey(key)` | Validate a 32-byte secp256k1 scalar |
+| `evaluatePolynomial(coeffs, x, n?)` | Modular polynomial evaluation |
+| `lagrangeInterpolateAtZero(points, n?)` | Reconstruct `P(0)` from `t` points |
