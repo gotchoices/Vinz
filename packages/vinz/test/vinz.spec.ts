@@ -297,8 +297,22 @@ describe('Vinz DKG', () => {
 				expect(share.encryptedShare).to.equal(expectedShare);
 			});
 
-			expect(result.nextPrivateState).to.exist; // State can optionally discard polynomial here, we don't check that
+			expect(result.nextPrivateState).to.exist;
+			expect(result.nextPrivateState!.polynomial).to.be.null; // polynomial discarded after share distribution
 			expect(result.nextPrivateState?.error).to.be.null;
+		});
+
+		it('should discard polynomial after PostShares computation', () => {
+			// Get p0 state after commitments
+			const resCommit = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
+			p0_state = resCommit.nextPrivateState!;
+			expect(p0_state.polynomial).to.be.an('array'); // polynomial exists after commitments
+
+			// Compute shares
+			const resShares = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView, { type: DKGActionType.PostShares });
+			expect(resShares.publicUpdate?.type).to.equal(DKGActionType.PostShares);
+			expect(resShares.nextPrivateState).to.exist;
+			expect(resShares.nextPrivateState!.polynomial).to.be.null; // polynomial discarded after shares
 		});
 
 		it('should determine VerifyShares after all shares are posted', () => {

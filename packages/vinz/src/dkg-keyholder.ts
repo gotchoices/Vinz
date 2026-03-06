@@ -251,7 +251,9 @@ export function computeKeyholderUpdate(
 						encryptedShare: shareValue
 					});
 				}
-				// Optional: discard polynomial
+				// Discard polynomial after share computation to reduce secret exposure window.
+				// Note: JavaScript runtimes cannot guarantee the original memory is zeroed by GC.
+				nextPrivateState.polynomial = null;
 				const payload: PostSharesPayload = { shares };
 				const publicUpdate: SharesUpdate = { type: DKGActionType.PostShares, participantId: nextPrivateState.id, payload };
 				return { publicUpdate, nextPrivateState };
