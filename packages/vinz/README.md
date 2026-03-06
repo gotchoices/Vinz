@@ -36,7 +36,7 @@ Imagine we need `t` out of `n` participants to reconstruct a secret.
 
 1.  **Polynomials:** Each participant `i` secretly chooses a random polynomial \( P_i(x) \) of degree \( t-1 \). Their contribution to the final secret key is \( a_{i,0} = P_i(0) \).
 2.  **Commitments:** Participant `i` computes public "commitments" to their polynomial's coefficients \( a_{i,k} \). Using the elliptic curve generator point \( G \), they calculate \( C_{i,k} = G \cdot a_{i,k} \) for each coefficient \( k \). These commitments \( C_{i,0}, C_{i,1}, ..., C_{i,t-1} \) are published. Note that \( C_{i,0} \) is the public key corresponding to participant `i`'s secret share \( a_{i,0} \).
-3.  **Shares:** Participant `i` calculates a secret share for every participant `j` by evaluating their polynomial: \( s_{ij} = P_i(j) \). This share \( s_{ij} \) is sent securely to participant `j`.
+3.  **Shares:** Participant `i` calculates a secret share for every participant `j` by evaluating their polynomial: \( s_{ij} = P_i(j) \). Each share is encrypted to the recipient's secp256k1 public key using per-share ECIES (ephemeral key + ChaCha20-Poly1305 AEAD) before being distributed.
 4.  **Verification:** Participant `j` receives the share \( s_{ij} \) from participant `i`. To verify it, `j` checks if the share matches the public commitments broadcast by `i`. They compute \( G \cdot s_{ij} \) and compare it to \( \sum_{k=0}^{t-1} C_{i,k} \cdot j^k \). Because elliptic curve math allows \( G \cdot (\sum a_{i,k} j^k) = \sum (G \cdot a_{i,k}) \cdot j^k = \sum C_{i,k} \cdot j^k \), this equation holds *if and only if* \( s_{ij} = P_i(j) \). This step prevents participant `i` from sending inconsistent shares.
 5.  **Final Secret Share:** After verifying shares from all other participants, participant `j` combines them to get their final secret share \( S_j = \sum_i s_{ij} \). This \( S_j \) represents the evaluation of the overall combined polynomial \( P(x) = \sum_i P_i(x) \) at point `j`.
 6.  **Composite Public Key:** The final shared public key is the sum of the commitments to the constant terms of everyone's polynomials: \( PK = \sum_i C_{i,0} = \sum_i (G \cdot a_{i,0}) = G \cdot (\sum_i a_{i,0}) = G \cdot P(0) \).
@@ -81,8 +81,8 @@ Participants interact with a shared state view (`DKGStateView`). In each round, 
 **Phases managed by `computeKeyholderUpdate`:**
 
 *   **PostCommitments:** Generates a secret polynomial and public commitments (`G*coeff`).
-*   **PostShares:** Calculates encrypted shares `P_i(j)` for each participant `j`. (Note: Current implementation simulates encryption).
-*   **VerifyShares:** Verifies received shares against sender commitments using the VSS equation. If successful, computes the final private share `S_j = sum(P_i(j))`.
+*   **PostShares:** Calculates shares `P_i(j)` for each participant `j` and encrypts each to the recipient's public key using per-share ECIES.
+*   **VerifyShares:** Checks session binding (termsHash), decrypts each received share using the participant's share decryption key, and verifies against sender commitments using the VSS equation. If successful, computes the final private share `S_j = sum(P_i(j))`.
 
 **3. Public Key Calculation:**
 
@@ -113,7 +113,7 @@ Participants interact with a shared state view (`DKGStateView`). In each round, 
 ## Key Types
 
 *   `DKGIdentifier`: Contains `terms` and `termsHash`.
-*   `DKGTerms`: Defines `n`, `threshold`, `participantIds`.
+*   `DKGTerms`: Defines `n`, `threshold`, `participantIds`, `participantPublicKeys`.
 *   `DKGStateView`: Read-only view of the full public state, includes `DKGIdentifier`.
 *   `KeyholderPrivateState`: Private state managed by the caller for each participant.
 *   `ComputationResult`: Return type for `computeKeyholderUpdate`.

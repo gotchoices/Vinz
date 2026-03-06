@@ -13,6 +13,14 @@ export function bigintToBytes(num: bigint, bytes = 32) {
 	return buffer;
 }
 
+export function bytesToBigint(bytes: Uint8Array): bigint {
+	let result = 0n;
+	for (const byte of bytes) {
+		result = (result << 8n) | BigInt(byte);
+	}
+	return result;
+}
+
 export async function hashBytes(...items: Uint8Array[]): Promise<Uint8Array> {
 	const concatenated = new Uint8Array(items.reduce((len, item) => len + item.length, 0));
 	let offset = 0;

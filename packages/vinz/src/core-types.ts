@@ -15,7 +15,7 @@ export type EncryptedShare = {
 	sourceId: string;
 	targetId: string;
 	termsHash: string; // Binds share to a specific DKG session
-	encryptedShare: bigint; // Simulate encryption
+	encryptedShare: Uint8Array; // ECIES ciphertext (81 bytes)
 };
 
 /** Represents the final computed share S_j held by keyholder j */

@@ -5,6 +5,7 @@ import type { KeyholderCommitments, EncryptedShare, FinalShareData } from './cor
 import { DKGActionType } from './dkg-actions.js';
 import type { DeterminedAction, CommitmentsUpdate, SharesUpdate, VerificationUpdate, PostCommitmentsPayload, PostSharesPayload, VerifySharesPayload, RevealSharePayload, RevealShareUpdate } from './dkg-actions.js';
 import { evaluatePolynomial } from './helpers.js';
+import { encryptShare, decryptShare } from './share-crypto.js';
 
 const G = Point.BASE;
 
@@ -13,6 +14,7 @@ export interface KeyholderPrivateState {
 	readonly id: string; // The user-provided arbitrary ID
 	readonly idNum: bigint; // Derived 1-based index for polynomial evaluation
 	readonly termsHash: string; // Store hash for consistency checks
+	readonly shareDecryptionKey: Uint8Array; // Private key for decrypting received shares
 	polynomial: bigint[] | null; // Secret polynomial coefficients
 	verifiedReceivedShares: Map<string, bigint> | null; // sourceId -> shareValue
 	computedFinalShare: FinalShareData | null;
@@ -23,20 +25,33 @@ export interface KeyholderPrivateState {
  * Initializes the private state for a keyholder.
  * @param keyholderId The participant's unique string ID.
  * @param deal The DKG identifier (terms and hash).
+ * @param shareDecryptionKey The private key for decrypting received shares. Must match the public key in deal.terms.participantPublicKeys.
  * @returns Initialized private state.
- * @throws Error if keyholderId is not found in terms.
+ * @throws Error if keyholderId is not found in terms, or if the decryption key doesn't match the registered public key.
  */
-export function initializeKeyholderPrivateState(keyholderId: string, deal: Readonly<DKGDeal>): KeyholderPrivateState {
+export function initializeKeyholderPrivateState(keyholderId: string, deal: Readonly<DKGDeal>, shareDecryptionKey: Uint8Array): KeyholderPrivateState {
 	const index = deal.terms.participantIds.indexOf(keyholderId);
 	if (index === -1) {
 		throw new Error(`ID ${keyholderId} not found in DKG terms participant list.`);
 	}
+
+	// Validate that the private key matches the registered public key
+	const registeredPubKey = deal.terms.participantPublicKeys[keyholderId];
+	if (!registeredPubKey) {
+		throw new Error(`No public key registered for participant ${keyholderId}`);
+	}
+	const derivedPubKey = Point.fromPrivateKey(shareDecryptionKey).toRawBytes(true);
+	if (derivedPubKey.length !== registeredPubKey.length || !derivedPubKey.every((b, i) => b === registeredPubKey[i])) {
+		throw new Error(`Share decryption key does not match registered public key for participant ${keyholderId}`);
+	}
+
 	const idNum = BigInt(index + 1); // 1-based index
 
 	return {
 		id: keyholderId,
 		idNum: idNum,
-		termsHash: deal.termsHash, // Store the hash from the identifier
+		termsHash: deal.termsHash,
+		shareDecryptionKey,
 		polynomial: null,
 		verifiedReceivedShares: null,
 		computedFinalShare: null,
@@ -100,22 +115,21 @@ export function determineKeyholderAction(
 
 // --- Internal Helper: Verify a single received share ---
 /**
- * Verifies a received share against the sender's commitments.
+ * Verifies a decrypted share value against the sender's commitments.
  * @param myIdNum The numeric ID (1-based index) of the recipient keyholder.
- * @param share The encrypted share received.
+ * @param shareValue The decrypted share value.
  * @param senderCommitments The commitments posted by the sender.
  * @returns A validation failure reason, or undefined if validation passes.
  */
 function verifyReceivedShare(
 	myIdNum: bigint,
-	share: EncryptedShare,
+	shareValue: bigint,
 	senderCommitments: KeyholderCommitments
 ): string | undefined {
 	const t = senderCommitments.commitments.length; // Degree + 1 = Threshold
-	const shareValue_sij = share.encryptedShare; // Assuming decryption happens elsewhere or is simulated
 
 	try {
-		const lhs = G.multiply(shareValue_sij);
+		const lhs = G.multiply(shareValue);
 		let rhs = Point.ZERO;
 		let jPowerK = 1n; // j^k where j is myIdNum
 
@@ -175,12 +189,12 @@ export interface ComputationResult {
  * @param action Optional: The predetermined action to compute. If not provided, it's determined internally.
  * @returns A ComputationResult containing the public update and the next private state.
  */
-export function computeKeyholderUpdate(
+export async function computeKeyholderUpdate(
 	currentPrivateState: KeyholderPrivateState,
 	deal: Readonly<DKGDeal>,
 	stateView: DKGStateView,
 	action?: DeterminedAction
-): ComputationResult {
+): Promise<ComputationResult> {
 
 	let nextPrivateState = { ...currentPrivateState }; // Start with a copy
 
@@ -241,15 +255,21 @@ export function computeKeyholderUpdate(
 					return { publicUpdate: null, nextPrivateState };
 				}
 				const shares: EncryptedShare[] = [];
-				for (let i = 0; i < deal.terms.participantIds.length; i++) { // Use dkgId.terms
+				for (let i = 0; i < deal.terms.participantIds.length; i++) {
 					const targetId = deal.terms.participantIds[i]!;
 					const targetIdNum = BigInt(i + 1);
 					const shareValue = evaluatePolynomial(nextPrivateState.polynomial, targetIdNum);
+					const recipientPubKey = deal.terms.participantPublicKeys[targetId];
+					if (!recipientPubKey) {
+						nextPrivateState.error = `Missing public key for participant ${targetId}`;
+						return { publicUpdate: null, nextPrivateState: null };
+					}
+					const ciphertext = await encryptShare(shareValue, recipientPubKey);
 					shares.push({
 						sourceId: nextPrivateState.id,
 						targetId: targetId,
 						termsHash: deal.termsHash,
-						encryptedShare: shareValue
+						encryptedShare: ciphertext,
 					});
 				}
 				// Discard polynomial after share computation to reduce secret exposure window.
@@ -265,7 +285,6 @@ export function computeKeyholderUpdate(
 					return { publicUpdate: null, nextPrivateState };
 				}
 				const allCommitments = stateView.participantContributions;
-				// Use dkgId.terms for participant list
 				const allDistributedShares: EncryptedShare[] = deal.terms.participantIds.flatMap(pid =>
 					stateView.participantContributions[pid]?.distributedShares ?? []
 				);
@@ -289,13 +308,22 @@ export function computeKeyholderUpdate(
 						failureReason = `Session binding mismatch from sender ${receivedShare.sourceId}`;
 						break;
 					}
-					const failure = verifyReceivedShare(nextPrivateState.idNum, receivedShare, senderCommitments);
+					// Decrypt the share
+					let shareValue: bigint;
+					try {
+						shareValue = await decryptShare(receivedShare.encryptedShare, nextPrivateState.shareDecryptionKey);
+					} catch (e) {
+						allValid = false;
+						failureReason = `Share decryption failed from sender ${receivedShare.sourceId}: ${e}`;
+						break;
+					}
+					const failure = verifyReceivedShare(nextPrivateState.idNum, shareValue, senderCommitments);
 					if (failure) {
 						allValid = false;
 						failureReason = `${failure} from sender ${receivedShare.sourceId}`;
 						break;
 					} else {
-						verifiedMap.set(receivedShare.sourceId, receivedShare.encryptedShare);
+						verifiedMap.set(receivedShare.sourceId, shareValue);
 					}
 				}
 				const payload: VerifySharesPayload = { verified: allValid, reason: failureReason };

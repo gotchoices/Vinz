@@ -20,6 +20,7 @@ The library decomposes into six modules, each with a single responsibility:
 | `dkg-state` | Public state interfaces and initialization helpers |
 | `dkg-actions` | Action/update discriminated unions for the protocol state machine |
 | `dkg-keyholder` | Per-participant DKG computation (the core algorithm) |
+| `share-crypto` | Per-share ECIES encryption/decryption (ChaCha20-Poly1305) |
 | `threshold` | Post-DKG operations: encryption, reconstruction, decryption |
 
 ---
@@ -30,13 +31,15 @@ Vinz separates state into three tiers, each with distinct ownership and visibili
 
 ### DKGDeal (Immutable Parameters)
 
-Created once via `createDKGTerms`. Contains the participant list, threshold, and a deterministic SHA-256 hash of those parameters. The hash acts as a session identifier — every piece of state references it for consistency checks.
+Created once via `createDKGTerms`. Contains the participant list, threshold, per-participant share encryption public keys, and a deterministic SHA-256 hash of those parameters. The hash acts as a session identifier — every piece of state references it for consistency checks.
 
 ```
 DKGDeal
-├── terms: DKGTerms { threshold, participantIds[] }
+├── terms: DKGTerms { threshold, participantIds[], participantPublicKeys: Record<id, Uint8Array> }
 └── termsHash: string (base64url of SHA-256)
 ```
+
+Each participant registers a compressed secp256k1 public key for receiving encrypted shares. These keys are included in the terms hash, preventing public key substitution attacks.
 
 ### Public State (DKGStateView)
 
@@ -47,7 +50,7 @@ DKGStateView
 ├── deal: DKGDeal
 ├── participantContributions: Record<id, ParticipantContributionState>
 │   ├── commitments?: KeyholderCommitments    ← Phase 1 output
-│   └── distributedShares?: EncryptedShare[]  ← Phase 2 output
+│   └── distributedShares?: EncryptedShare[]  ← Phase 2 output (ECIES encrypted)
 ├── participantVerifications: Record<id, ParticipantVerificationState>
 │   ├── verified?: boolean                    ← Phase 3 output
 │   └── reason?: string
@@ -65,6 +68,7 @@ KeyholderPrivateState
 ├── id: string                              (user-provided identifier)
 ├── idNum: bigint                           (1-based index, derived from sorted position)
 ├── termsHash: string                       (consistency anchor)
+├── shareDecryptionKey: Uint8Array          (private key for decrypting received shares)
 ├── polynomial: bigint[] | null             (secret coefficients, set in Phase 1)
 ├── verifiedReceivedShares: Map | null      (sourceId → share value, set in Phase 3)
 ├── computedFinalShare: FinalShareData | null (S_j, set in Phase 3)
@@ -121,13 +125,13 @@ Once all participants have posted commitments, each participant evaluates their 
 s_ij = P_i(j) mod n    for each participant j
 ```
 
-These shares are posted publicly. (The current implementation simulates encryption — the transport layer is expected to provide confidentiality.)
+Each share value is encrypted to the recipient's public key using per-share ECIES (ephemeral key + ChaCha20-Poly1305 AEAD). The ciphertext is 81 bytes: 33 (ephemeral pubkey) + 48 (32 plaintext + 16 AEAD tag). Shares also carry a `termsHash` field for session binding.
 
 **Trigger:** All commitments present, own shares not yet posted.
 
 ### Phase 3: Verify Shares
 
-Once all shares are posted, each participant verifies every share they received. For share `s_ij` from participant `i`, recipient `j` checks:
+Once all shares are posted, each participant first checks the `termsHash` on each received share (session binding), then decrypts the ECIES ciphertext using their share decryption key. The decrypted share `s_ij` from participant `i` is verified by recipient `j`:
 
 ```
 G · s_ij  =?=  Σ_{k=0}^{t-1} C_{ik} · j^k
@@ -267,14 +271,15 @@ Feldman VSS over secp256k1 is not post-quantum secure. Lattice-based alternative
 index.ts (barrel)
   ├── core-types.ts ◄──────────────── leaf (no imports)
   ├── helpers.ts ◄─────────────────── leaf (@noble/secp256k1, multiformats)
-  ├── dkg-terms.ts ◄──── helpers
+  ├── share-crypto.ts ◄── helpers, @noble/secp256k1, @noble/ciphers
+  ├── dkg-terms.ts ◄──── helpers, @noble/secp256k1
   ├── dkg-actions.ts ◄── core-types
   ├── dkg-state.ts ◄──── dkg-terms, core-types
-  ├── dkg-keyholder.ts ◄ dkg-terms, dkg-state, dkg-actions, core-types, helpers
+  ├── dkg-keyholder.ts ◄ dkg-terms, dkg-state, dkg-actions, core-types, helpers, share-crypto
   └── threshold.ts ◄──── dkg-state, core-types, helpers
 ```
 
-`dkg-keyholder` is the most connected module — it orchestrates the protocol. `threshold` is independent of the keyholder logic; it only needs the final state and the math primitives.
+`dkg-keyholder` is the most connected module — it orchestrates the protocol. `share-crypto` handles per-share ECIES encryption/decryption. `threshold` is independent of the keyholder logic; it only needs the final state and the math primitives.
 
 ---
 
@@ -313,9 +318,9 @@ Once a keyholder enters an error state (`error !== null`), all subsequent calls 
 
 | Function | Purpose |
 |---|---|
-| `createDKGTerms(threshold, ids)` | Create a sealed deal from participant IDs |
-| `genDKGTerms(n, threshold)` | Generate a deal with auto-numbered participants |
-| `initializeKeyholderPrivateState(id, deal)` | Create initial private state for a participant |
+| `createDKGTerms(threshold, participants)` | Create a sealed deal from participant descriptors (id + share public key) |
+| `genDKGTerms(n, threshold)` | Generate a deal with auto-numbered participants and keypairs |
+| `initializeKeyholderPrivateState(id, deal, shareDecryptionKey)` | Create initial private state for a participant |
 | `initParticipantContributionState(hash, id)` | Initialize empty contribution state |
 | `initParticipantVerificationState(hash, id)` | Initialize empty verification state |
 | `initCommonDKGState(hash)` | Initialize empty common state |
@@ -339,11 +344,19 @@ Once a keyholder enters an error state (`error !== null`), all subsequent calls 
 | `encryptData(message, pubkey)` | ECIES encryption with composite public key |
 | `decryptDataWithReconstructedKey(data, privkey)` | ECIES decryption with reconstructed key |
 
+### Share Encryption
+
+| Function | Purpose |
+|---|---|
+| `encryptShare(shareValue, recipientPublicKey)` | ECIES encrypt a share value to a recipient's public key |
+| `decryptShare(ciphertext, recipientPrivateKey)` | ECIES decrypt a share ciphertext |
+
 ### Helpers (also exported)
 
 | Function | Purpose |
 |---|---|
 | `bigintToBytes(num, bytes?)` | Fixed-size big-endian serialization |
+| `bytesToBigint(bytes)` | Deserialize big-endian bytes to bigint |
 | `hashBytes(...items)` | SHA-256 of concatenated byte arrays |
 | `ensureValidPrivateKey(key)` | Validate a 32-byte secp256k1 scalar |
 | `evaluatePolynomial(coeffs, x, n?)` | Modular polynomial evaluation |

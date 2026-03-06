@@ -7,12 +7,12 @@ import {
 	initParticipantContributionState, initParticipantVerificationState, initCommonDKGState,
 	DKGActionType, calculateCompositePublicKey, encryptData, reconstructPrivateKey, decryptDataWithReconstructedKey,
 	initializeKeyholderPrivateState, computeKeyholderUpdate, computeRevealShareUpdate, genDKGTerms, createDKGTerms,
-	determineKeyholderAction
+	determineKeyholderAction, encryptShare, decryptShare
 } from '../src/index.js';
 import type {
 	DKGStateView, ParticipantContributionState, ParticipantVerificationState,
 	CommonDKGState, CommitmentsUpdate, SharesUpdate, VerificationUpdate, RevealShareUpdate,
-	KeyholderPrivateState, ComputationResult, DKGDeal,
+	KeyholderPrivateState, ComputationResult, DKGDeal, DKGParticipant, GenDKGTermsResult,
 	PostCommitmentsPayload, PostSharesPayload, VerifySharesPayload,
 	EncryptedShare, RevealedShare
 } from '../src/index.js';
@@ -106,10 +106,10 @@ function applyDKGUpdates(
 
 /** Runs a full DKG and returns the resulting state for further testing. */
 async function runFullDKG(n: number, threshold: number) {
-	const deal = await genDKGTerms(n, threshold);
+	const { deal, sharePrivateKeys } = await genDKGTerms(n, threshold);
 	const privateStates: Record<string, KeyholderPrivateState> = {};
 	deal.terms.participantIds.forEach(id => {
-		privateStates[id] = initializeKeyholderPrivateState(id, deal);
+		privateStates[id] = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
 	});
 	let sharedState = createEmptyDKGState(deal);
 	let updates: any[] = [];
@@ -117,7 +117,7 @@ async function runFullDKG(n: number, threshold: number) {
 	// Commitments
 	for (const id of deal.terms.participantIds) {
 		const stateView = createDKGStateView(deal, sharedState);
-		const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+		const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 		updates.push(res.publicUpdate);
 		privateStates[id] = res.nextPrivateState!;
 	}
@@ -127,7 +127,7 @@ async function runFullDKG(n: number, threshold: number) {
 	// Shares
 	for (const id of deal.terms.participantIds) {
 		const stateView = createDKGStateView(deal, sharedState);
-		const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+		const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 		updates.push(res.publicUpdate);
 		privateStates[id] = res.nextPrivateState!;
 	}
@@ -138,7 +138,7 @@ async function runFullDKG(n: number, threshold: number) {
 	const successfulIds: string[] = [];
 	for (const id of deal.terms.participantIds) {
 		const stateView = createDKGStateView(deal, sharedState);
-		const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+		const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 		updates.push(res.publicUpdate);
 		if (res.publicUpdate?.type === DKGActionType.VerifyShares && (res.publicUpdate.payload as VerifySharesPayload).verified) {
 			successfulIds.push(id);
@@ -152,7 +152,7 @@ async function runFullDKG(n: number, threshold: number) {
 	const compositePublicKey = calculateCompositePublicKey(finalStateView);
 	sharedState.commonState.compositePublicKey = compositePublicKey;
 
-	return { deal, privateStates, sharedState, successfulIds, compositePublicKey };
+	return { deal, sharePrivateKeys, privateStates, sharedState, successfulIds, compositePublicKey };
 }
 
 /** Reveals shares for given IDs and returns revealed share data. */
@@ -180,56 +180,93 @@ function revealShares(
 
 describe('Vinz DKG', () => {
 	describe('DKG Terms', () => {
+		/** Helper to create DKGParticipant[] from string IDs with auto-generated keys */
+		async function makeParticipants(ids: string[]): Promise<DKGParticipant[]> {
+			return ids.map(id => {
+				const privKey = utils.randomPrivateKey();
+				const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+				return { id, sharePublicKey: pubKey };
+			});
+		}
+
 		it('should create valid DKG terms and deal', async () => {
 			const threshold = 3;
-			const participantIds = ['a', 'b', 'c', 'd'];
-			const deal = await createDKGTerms(threshold, participantIds);
+			const participants = await makeParticipants(['a', 'b', 'c', 'd']);
+			const deal = await createDKGTerms(threshold, participants);
 
 			expect(deal).to.exist;
 			expect(deal.terms.threshold).to.equal(threshold);
-			expect(deal.terms.participantIds).to.deep.equal(participantIds.sort()); // Should be sorted
+			expect(deal.terms.participantIds).to.deep.equal(['a', 'b', 'c', 'd'].sort());
 			expect(deal.termsHash).to.be.a('string').with.length.greaterThan(10);
+			expect(deal.terms.participantPublicKeys).to.have.keys(['a', 'b', 'c', 'd']);
 		});
 
 		it('should generate terms with genDKGTerms', async () => {
 			const n = 5;
 			const threshold = 3;
-			const deal = await genDKGTerms(n, threshold);
+			const { deal, sharePrivateKeys } = await genDKGTerms(n, threshold);
 
 			expect(deal.terms.participantIds).to.have.lengthOf(n);
 			expect(deal.terms.threshold).to.equal(threshold);
 			expect(deal.terms.participantIds[0]).to.equal('0');
 			expect(deal.terms.participantIds[n - 1]).to.equal(String(n - 1));
 			expect(deal.termsHash).to.be.a('string');
+			expect(Object.keys(sharePrivateKeys)).to.have.lengthOf(n);
+			// Verify each private key matches the public key in terms
+			for (const id of deal.terms.participantIds) {
+				const derivedPub = Point.fromPrivateKey(sharePrivateKeys[id]!).toRawBytes(true);
+				expect(Buffer.from(derivedPub)).to.deep.equal(Buffer.from(deal.terms.participantPublicKeys[id]!));
+			}
 		});
 
 		it('should throw error for invalid threshold (t > n)', async () => {
-			await expect(createDKGTerms(5, ['a', 'b', 'c'])).to.be.rejectedWith('Invalid threshold');
+			const participants = await makeParticipants(['a', 'b', 'c']);
+			await expect(createDKGTerms(5, participants)).to.be.rejectedWith('Invalid threshold');
 		});
 
 		it('should throw error for invalid threshold (t < 1)', async () => {
-			await expect(createDKGTerms(0, ['a', 'b', 'c'])).to.be.rejectedWith('Invalid threshold');
+			const participants = await makeParticipants(['a', 'b', 'c']);
+			await expect(createDKGTerms(0, participants)).to.be.rejectedWith('Invalid threshold');
 		});
 
 		it('should throw error for no participants', async () => {
 			await expect(createDKGTerms(1, [])).to.be.rejectedWith('Must be at least one participant');
 		});
+
+		it('should throw error for invalid public key', async () => {
+			const participants: DKGParticipant[] = [
+				{ id: 'a', sharePublicKey: new Uint8Array(33).fill(0xFF) }
+			];
+			await expect(createDKGTerms(1, participants)).to.be.rejectedWith('Invalid public key');
+		});
+
+		it('should produce different hash when public keys differ', async () => {
+			const participants1 = await makeParticipants(['a', 'b']);
+			const participants2 = await makeParticipants(['a', 'b']);
+			const deal1 = await createDKGTerms(2, participants1);
+			const deal2 = await createDKGTerms(2, participants2);
+			expect(deal1.termsHash).to.not.equal(deal2.termsHash);
+		});
 	});
 
 	describe('Keyholder Initialization', () => {
 		let deal: DKGDeal;
+		let sharePrivateKeys: Record<string, Uint8Array>;
 
 		before(async () => {
-			deal = await genDKGTerms(3, 2);
+			const result = await genDKGTerms(3, 2);
+			deal = result.deal;
+			sharePrivateKeys = result.sharePrivateKeys;
 		});
 
 		it('should initialize keyholder private state correctly', () => {
 			const participantId = deal.terms.participantIds[1]!; // '1'
-			const state = initializeKeyholderPrivateState(participantId, deal);
+			const state = initializeKeyholderPrivateState(participantId, deal, sharePrivateKeys[participantId]!);
 
 			expect(state.id).to.equal(participantId);
 			expect(state.idNum).to.equal(2n); // 1-based index
 			expect(state.termsHash).to.equal(deal.termsHash);
+			expect(state.shareDecryptionKey).to.deep.equal(sharePrivateKeys[participantId]!);
 			expect(state.polynomial).to.be.null;
 			expect(state.verifiedReceivedShares).to.be.null;
 			expect(state.computedFinalShare).to.be.null;
@@ -237,7 +274,14 @@ describe('Vinz DKG', () => {
 		});
 
 		it('should throw error if keyholder ID not in terms', () => {
-			expect(() => initializeKeyholderPrivateState('nonexistent', deal)).to.throw('not found in DKG terms');
+			const dummyKey = utils.randomPrivateKey();
+			expect(() => initializeKeyholderPrivateState('nonexistent', deal, dummyKey)).to.throw('not found in DKG terms');
+		});
+
+		it('should throw error if share decryption key does not match registered public key', () => {
+			const participantId = deal.terms.participantIds[0]!;
+			const wrongKey = utils.randomPrivateKey();
+			expect(() => initializeKeyholderPrivateState(participantId, deal, wrongKey)).to.throw('does not match registered public key');
 		});
 	});
 
@@ -271,19 +315,25 @@ describe('Vinz DKG', () => {
 
 	describe('Keyholder Actions & Computations', () => {
 		let deal_3_2: DKGDeal;
+		let keys_3_2: Record<string, Uint8Array>;
 		let deal_5_3: DKGDeal;
+		let keys_5_3: Record<string, Uint8Array>;
 		let p0_state: KeyholderPrivateState, p1_state: KeyholderPrivateState, p2_state: KeyholderPrivateState;
 		let sharedState: TestDKGSharedState;
 		let initialStateView: DKGStateView;
 
 		beforeEach(async () => {
-			deal_3_2 = await genDKGTerms(3, 2); // n=3, t=2
-			deal_5_3 = await genDKGTerms(5, 3); // n=5, t=3
+			const r1 = await genDKGTerms(3, 2); // n=3, t=2
+			deal_3_2 = r1.deal;
+			keys_3_2 = r1.sharePrivateKeys;
+			const r2 = await genDKGTerms(5, 3); // n=5, t=3
+			deal_5_3 = r2.deal;
+			keys_5_3 = r2.sharePrivateKeys;
 
 			// Setup for deal_3_2
-			p0_state = initializeKeyholderPrivateState(deal_3_2.terms.participantIds[0]!, deal_3_2);
-			p1_state = initializeKeyholderPrivateState(deal_3_2.terms.participantIds[1]!, deal_3_2);
-			p2_state = initializeKeyholderPrivateState(deal_3_2.terms.participantIds[2]!, deal_3_2);
+			p0_state = initializeKeyholderPrivateState(deal_3_2.terms.participantIds[0]!, deal_3_2, keys_3_2[deal_3_2.terms.participantIds[0]!]!);
+			p1_state = initializeKeyholderPrivateState(deal_3_2.terms.participantIds[1]!, deal_3_2, keys_3_2[deal_3_2.terms.participantIds[1]!]!);
+			p2_state = initializeKeyholderPrivateState(deal_3_2.terms.participantIds[2]!, deal_3_2, keys_3_2[deal_3_2.terms.participantIds[2]!]!);
 			sharedState = createEmptyDKGState(deal_3_2);
 			initialStateView = createDKGStateView(deal_3_2, sharedState);
 		});
@@ -293,8 +343,8 @@ describe('Vinz DKG', () => {
 			expect(action.type).to.equal(DKGActionType.PostCommitments);
 		});
 
-		it('should compute PostCommitments update', () => {
-			const result = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
+		it('should compute PostCommitments update', async () => {
+			const result = await computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
 
 			expect(result.publicUpdate).to.exist;
 			expect(result.publicUpdate?.type).to.equal(DKGActionType.PostCommitments);
@@ -311,9 +361,9 @@ describe('Vinz DKG', () => {
 			expect(result.nextPrivateState?.error).to.be.null;
 		});
 
-		it('should determine NoAction if waiting for commitments', () => {
+		it('should determine NoAction if waiting for commitments', async () => {
 			// p0 posts commitments
-			const res0 = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
+			const res0 = await computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
 			sharedState = applyDKGUpdates(sharedState, [res0.publicUpdate]);
 			p0_state = res0.nextPrivateState!;
 			const stateView1 = createDKGStateView(deal_3_2, sharedState);
@@ -331,16 +381,16 @@ describe('Vinz DKG', () => {
 			}
 		});
 
-		it('should determine PostShares after all commitments are posted', () => {
+		it('should determine PostShares after all commitments are posted', async () => {
 			// All participants post commitments
 			const updates: CommitmentsUpdate[] = [];
 			let states = [p0_state, p1_state, p2_state];
-			states.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, initialStateView);
+			for (let i = 0; i < states.length; i++) {
+				const res = await computeKeyholderUpdate(states[i]!, deal_3_2, initialStateView);
 				expect(res.publicUpdate?.type).to.equal(DKGActionType.PostCommitments);
 				updates.push(res.publicUpdate! as CommitmentsUpdate);
 				states[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewCommitmentsDone = createDKGStateView(deal_3_2, sharedState);
 
@@ -349,26 +399,22 @@ describe('Vinz DKG', () => {
 			expect(action.type).to.equal(DKGActionType.PostShares);
 		});
 
-		it('should compute PostShares update', () => {
+		it('should compute PostShares update', async () => {
 			// Get p0 state after it computed commitments
-			const resCommit = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
+			const resCommit = await computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
 			p0_state = resCommit.nextPrivateState!;
 			// Assume all commitments are in stateView for action determination (not strictly needed for computation itself)
-			const result = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView, { type: DKGActionType.PostShares });
+			const result = await computeKeyholderUpdate(p0_state, deal_3_2, initialStateView, { type: DKGActionType.PostShares });
 
 			expect(result.publicUpdate).to.exist;
 			expect(result.publicUpdate?.type).to.equal(DKGActionType.PostShares);
 			expect(result.publicUpdate?.participantId).to.equal(p0_state.id);
 			const payload = result.publicUpdate?.payload as PostSharesPayload;
 			expect(payload?.shares).to.be.an('array').with.lengthOf(deal_3_2.terms.participantIds.length); // n=3
-			payload?.shares.forEach((share, i) => {
+			payload?.shares.forEach((share, _i) => {
 				expect(share.sourceId).to.equal(p0_state.id);
-				expect(share.targetId).to.equal(deal_3_2.terms.participantIds[i]);
 				expect(share.termsHash).to.equal(deal_3_2.termsHash);
-				expect(share.encryptedShare).to.be.a('bigint');
-				// Verify the share value against the polynomial
-				const expectedShare = evaluatePolynomial(p0_state.polynomial!, BigInt(i + 1));
-				expect(share.encryptedShare).to.equal(expectedShare);
+				expect(share.encryptedShare).to.be.instanceOf(Uint8Array).with.lengthOf(81);
 			});
 
 			expect(result.nextPrivateState).to.exist;
@@ -376,39 +422,39 @@ describe('Vinz DKG', () => {
 			expect(result.nextPrivateState?.error).to.be.null;
 		});
 
-		it('should discard polynomial after PostShares computation', () => {
+		it('should discard polynomial after PostShares computation', async () => {
 			// Get p0 state after commitments
-			const resCommit = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
+			const resCommit = await computeKeyholderUpdate(p0_state, deal_3_2, initialStateView);
 			p0_state = resCommit.nextPrivateState!;
 			expect(p0_state.polynomial).to.be.an('array'); // polynomial exists after commitments
 
 			// Compute shares
-			const resShares = computeKeyholderUpdate(p0_state, deal_3_2, initialStateView, { type: DKGActionType.PostShares });
+			const resShares = await computeKeyholderUpdate(p0_state, deal_3_2, initialStateView, { type: DKGActionType.PostShares });
 			expect(resShares.publicUpdate?.type).to.equal(DKGActionType.PostShares);
 			expect(resShares.nextPrivateState).to.exist;
 			expect(resShares.nextPrivateState!.polynomial).to.be.null; // polynomial discarded after shares
 		});
 
-		it('should determine VerifyShares after all shares are posted', () => {
+		it('should determine VerifyShares after all shares are posted', async () => {
 			// Run full commitment and share posting phases
 			let currentStates = [p0_state, p1_state, p2_state];
 			let updates: any[] = [];
 			// Commitments
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, initialStateView);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, initialStateView);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewCommitments = createDKGStateView(deal_3_2, sharedState);
 			updates = [];
 			// Shares
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, stateViewCommitments);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, stateViewCommitments);
 				expect(res.publicUpdate?.type).to.equal(DKGActionType.PostShares);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewSharesDone = createDKGStateView(deal_3_2, sharedState);
 
@@ -417,28 +463,28 @@ describe('Vinz DKG', () => {
 			expect(action.type).to.equal(DKGActionType.VerifyShares);
 		});
 
-		it('should compute VerifyShares update (successful verification)', () => {
+		it('should compute VerifyShares update (successful verification)', async () => {
 			// Run full commitment and share posting phases correctly
 			let currentStates = [p0_state, p1_state, p2_state];
 			let updates: any[] = [];
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, initialStateView);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, initialStateView);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewCommitments = createDKGStateView(deal_3_2, sharedState);
 			updates = [];
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, stateViewCommitments);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, stateViewCommitments);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewSharesDone = createDKGStateView(deal_3_2, sharedState);
 
 			// Compute verification for p0
-			const result = computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewSharesDone);
+			const result = await computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewSharesDone);
 
 			expect(result.publicUpdate).to.exist;
 			expect(result.publicUpdate?.type).to.equal(DKGActionType.VerifyShares);
@@ -458,74 +504,73 @@ describe('Vinz DKG', () => {
 			expect(result.nextPrivateState?.error).to.be.null;
 		});
 
-		it('should compute VerifyShares update (failed verification)', () => {
+		it('should compute VerifyShares update (failed verification - corrupted ciphertext)', async () => {
 			// Run commitment phase
 			let currentStates = [p0_state, p1_state, p2_state];
 			let updates: any[] = [];
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, initialStateView);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, initialStateView);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewCommitments = createDKGStateView(deal_3_2, sharedState);
 			updates = [];
-			// Post shares, but p1 posts a bad share to p0
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, stateViewCommitments);
-				if (i === 1) { // p1 is sending
-					// Cast payload before accessing shares
+			// Post shares, but p1 posts a corrupted ciphertext for p0's share
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, stateViewCommitments);
+				if (i === 1) {
 					const currentPayload = res.publicUpdate!.payload as PostSharesPayload;
 					const badShares = currentPayload.shares.map((s: EncryptedShare, j: number) => {
-						if (j === 0) return { ...s, encryptedShare: s.encryptedShare + 1n }; // Corrupt share for p0
+						if (j === 0) {
+							// Corrupt a byte in the ciphertext portion (after 33-byte ephemeral pubkey)
+							const corrupted = new Uint8Array(s.encryptedShare);
+							corrupted[40] = corrupted[40]! ^ 0xff;
+							return { ...s, encryptedShare: corrupted };
+						}
 						return s;
 					});
 					updates.push({ ...res.publicUpdate!, payload: { shares: badShares } });
 				} else {
 					updates.push(res.publicUpdate);
 				}
-				// Ensure nextPrivateState is assigned even if publicUpdate is null (though unlikely here)
 				if (res.nextPrivateState) {
 					currentStates[i] = res.nextPrivateState;
-				} else if (!currentStates[i]!.error) {
-					// If computation failed without error, mark private state (should not happen ideally)
-					currentStates[i]!.error = "Computation failed unexpectedly";
 				}
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewBadShares = createDKGStateView(deal_3_2, sharedState);
 
-			// Compute verification for p0
-			const result = computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewBadShares);
+			// Compute verification for p0 — should fail on decryption
+			const result = await computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewBadShares);
 
 			expect(result.publicUpdate).to.exist;
 			expect(result.publicUpdate?.type).to.equal(DKGActionType.VerifyShares);
-			// Cast payload to the expected type for this test
 			const payload = result.publicUpdate?.payload as VerifySharesPayload;
 			expect(payload?.verified).to.be.false;
-			expect(payload?.reason).to.contain('does not match commitment').and.contain(currentStates[1]!.id);
+			expect(payload?.reason).to.contain(currentStates[1]!.id);
 
 			expect(result.nextPrivateState).to.exist;
 			expect(result.nextPrivateState?.verifiedReceivedShares).to.be.null;
 			expect(result.nextPrivateState?.computedFinalShare).to.be.null;
-			expect(result.nextPrivateState?.error).to.be.null; // Verification failure is not a keyholder error state
+			expect(result.nextPrivateState?.error).to.be.null;
 		});
 
-		it('should reject shares with mismatched termsHash (session binding)', () => {
+		it('should reject shares with mismatched termsHash (session binding)', async () => {
 			// Run commitment phase
 			let currentStates = [p0_state, p1_state, p2_state];
 			let updates: any[] = [];
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, initialStateView);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, initialStateView);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewCommitments = createDKGStateView(deal_3_2, sharedState);
 			updates = [];
 			// Post shares, but p1 posts shares with a wrong termsHash
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, stateViewCommitments);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, stateViewCommitments);
 				if (i === 1) {
 					const currentPayload = res.publicUpdate!.payload as PostSharesPayload;
 					const badShares = currentPayload.shares.map((s: EncryptedShare) => ({
@@ -538,12 +583,12 @@ describe('Vinz DKG', () => {
 				if (res.nextPrivateState) {
 					currentStates[i] = res.nextPrivateState;
 				}
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewBadSession = createDKGStateView(deal_3_2, sharedState);
 
 			// Compute verification for p0 — should fail on session binding before commitment check
-			const result = computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewBadSession);
+			const result = await computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewBadSession);
 
 			expect(result.publicUpdate).to.exist;
 			expect(result.publicUpdate?.type).to.equal(DKGActionType.VerifyShares);
@@ -557,30 +602,30 @@ describe('Vinz DKG', () => {
 			expect(result.nextPrivateState?.error).to.be.null;
 		});
 
-		it('should determine NoAction after successful verification', () => {
+		it('should determine NoAction after successful verification', async () => {
 			// Run full DKG successfully through verification for p0
 			let currentStates = [p0_state, p1_state, p2_state];
 			let updates: any[] = [];
 			// Commitments
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, initialStateView);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, initialStateView);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewCommitments = createDKGStateView(deal_3_2, sharedState);
 			updates = [];
 			// Shares
-			currentStates.forEach((state, i) => {
-				const res = computeKeyholderUpdate(state, deal_3_2, stateViewCommitments);
+			for (let i = 0; i < currentStates.length; i++) {
+				const res = await computeKeyholderUpdate(currentStates[i]!, deal_3_2, stateViewCommitments);
 				updates.push(res.publicUpdate);
 				currentStates[i] = res.nextPrivateState!;
-			});
+			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			const stateViewSharesDone = createDKGStateView(deal_3_2, sharedState);
 			updates = [];
 			// Verification (only p0 computes and updates state)
-			const resVerify = computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewSharesDone);
+			const resVerify = await computeKeyholderUpdate(currentStates[0]!, deal_3_2, stateViewSharesDone);
 			// Check type before accessing payload properties
 			expect(resVerify.publicUpdate?.type).to.equal(DKGActionType.VerifyShares);
 			if (resVerify.publicUpdate?.type === DKGActionType.VerifyShares) {
@@ -630,10 +675,10 @@ describe('Vinz DKG', () => {
 			const message = 'Test message for Vinz!';
 
 			// --- DKG Phase ---
-			const deal = await genDKGTerms(n, threshold);
+			const { deal, sharePrivateKeys } = await genDKGTerms(n, threshold);
 			let privateStates: Record<string, KeyholderPrivateState> = {};
 			deal.terms.participantIds.forEach(id => {
-				privateStates[id] = initializeKeyholderPrivateState(id, deal);
+				privateStates[id] = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
 			});
 			let sharedState = createEmptyDKGState(deal);
 			let updates: any[] = [];
@@ -641,7 +686,7 @@ describe('Vinz DKG', () => {
 			// Commitments
 			for (const id of deal.terms.participantIds) {
 				const stateView = createDKGStateView(deal, sharedState);
-				const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 				expect(res.publicUpdate?.type).to.equal(DKGActionType.PostCommitments);
 				updates.push(res.publicUpdate);
 				privateStates[id] = res.nextPrivateState!;
@@ -652,7 +697,7 @@ describe('Vinz DKG', () => {
 			// Shares
 			for (const id of deal.terms.participantIds) {
 				const stateView = createDKGStateView(deal, sharedState);
-				const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 				expect(res.publicUpdate?.type).to.equal(DKGActionType.PostShares);
 				updates.push(res.publicUpdate);
 				privateStates[id] = res.nextPrivateState!;
@@ -664,10 +709,9 @@ describe('Vinz DKG', () => {
 			const successfulIds: string[] = [];
 			for (const id of deal.terms.participantIds) {
 				const stateView = createDKGStateView(deal, sharedState);
-				const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 				expect(res.publicUpdate?.type).to.equal(DKGActionType.VerifyShares);
 				updates.push(res.publicUpdate);
-				// Check type before accessing verified
 				if (res.publicUpdate?.type === DKGActionType.VerifyShares && (res.publicUpdate.payload as VerifySharesPayload).verified) {
 					successfulIds.push(id);
 				}
@@ -781,7 +825,17 @@ describe('Vinz DKG', () => {
 		});
 
 		it('should deduplicate participant IDs in createDKGTerms', async () => {
-			const deal = await createDKGTerms(2, ['alice', 'bob', 'alice', 'bob', 'charlie']);
+			const keyA = utils.randomPrivateKey();
+			const keyB = utils.randomPrivateKey();
+			const keyC = utils.randomPrivateKey();
+			const participants: DKGParticipant[] = [
+				{ id: 'alice', sharePublicKey: Point.fromPrivateKey(keyA).toRawBytes(true) },
+				{ id: 'bob', sharePublicKey: Point.fromPrivateKey(keyB).toRawBytes(true) },
+				{ id: 'alice', sharePublicKey: Point.fromPrivateKey(keyA).toRawBytes(true) },
+				{ id: 'bob', sharePublicKey: Point.fromPrivateKey(keyB).toRawBytes(true) },
+				{ id: 'charlie', sharePublicKey: Point.fromPrivateKey(keyC).toRawBytes(true) },
+			];
+			const deal = await createDKGTerms(2, participants);
 			expect(deal.terms.participantIds).to.have.lengthOf(3);
 			expect(deal.terms.participantIds).to.deep.equal(['alice', 'bob', 'charlie']);
 		});
@@ -789,26 +843,26 @@ describe('Vinz DKG', () => {
 
 	describe('Error Paths', () => {
 		it('should return null from computeKeyholderUpdate with mismatched termsHash', async () => {
-			const deal1 = await createDKGTerms(2, ['alice', 'bob', 'charlie']);
-			const deal2 = await createDKGTerms(2, ['alice', 'bob', 'dave']);
-			const state = initializeKeyholderPrivateState('alice', deal1);
+			const { deal: deal1, sharePrivateKeys: keys1 } = await genDKGTerms(3, 2);
+			const { deal: deal2 } = await genDKGTerms(3, 2);
+			const state = initializeKeyholderPrivateState(deal1.terms.participantIds[0]!, deal1, keys1[deal1.terms.participantIds[0]!]!);
 			const sharedState = createEmptyDKGState(deal2);
 			const stateView = createDKGStateView(deal2, sharedState);
 
 			// Private state termsHash (from deal1) won't match deal2's termsHash
-			const result = computeKeyholderUpdate(state, deal2, stateView);
+			const result = await computeKeyholderUpdate(state, deal2, stateView);
 			expect(result.nextPrivateState).to.be.null;
 			expect(result.publicUpdate).to.be.null;
 		});
 
 		it('should return null from computeKeyholderUpdate when keyholder already in error state', async () => {
-			const deal = await genDKGTerms(3, 2);
-			const state = initializeKeyholderPrivateState(deal.terms.participantIds[0]!, deal);
+			const { deal, sharePrivateKeys } = await genDKGTerms(3, 2);
+			const state = initializeKeyholderPrivateState(deal.terms.participantIds[0]!, deal, sharePrivateKeys[deal.terms.participantIds[0]!]!);
 			state.error = 'previous fatal error';
 			const sharedState = createEmptyDKGState(deal);
 			const stateView = createDKGStateView(deal, sharedState);
 
-			const result = computeKeyholderUpdate(state, deal, stateView);
+			const result = await computeKeyholderUpdate(state, deal, stateView);
 			expect(result.publicUpdate).to.be.null;
 			expect(result.nextPrivateState).to.exist;
 			expect(result.nextPrivateState?.error).to.equal('previous fatal error');
@@ -931,10 +985,10 @@ describe('Vinz DKG', () => {
 
 	describe('Adversarial Scenarios', () => {
 		it('should detect when multiple participants submit bad shares', async () => {
-			const deal = await genDKGTerms(4, 3);
+			const { deal, sharePrivateKeys } = await genDKGTerms(4, 3);
 			const privateStates: Record<string, KeyholderPrivateState> = {};
 			deal.terms.participantIds.forEach(id => {
-				privateStates[id] = initializeKeyholderPrivateState(id, deal);
+				privateStates[id] = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
 			});
 			let sharedState = createEmptyDKGState(deal);
 			let updates: any[] = [];
@@ -942,22 +996,26 @@ describe('Vinz DKG', () => {
 			// Commitments
 			for (const id of deal.terms.participantIds) {
 				const stateView = createDKGStateView(deal, sharedState);
-				const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 				updates.push(res.publicUpdate);
 				privateStates[id] = res.nextPrivateState!;
 			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 			updates = [];
 
-			// Shares — p1 and p2 send corrupted shares to p0
+			// Shares — p1 and p2 send corrupted ciphertext to p0
 			for (let i = 0; i < deal.terms.participantIds.length; i++) {
 				const id = deal.terms.participantIds[i]!;
 				const stateView = createDKGStateView(deal, sharedState);
-				const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
 				if (i === 1 || i === 2) {
 					const payload = res.publicUpdate!.payload as PostSharesPayload;
 					const badShares = payload.shares.map((s: EncryptedShare, j: number) => {
-						if (j === 0) return { ...s, encryptedShare: s.encryptedShare + 99n };
+						if (j === 0) {
+							const corrupted = new Uint8Array(s.encryptedShare);
+							corrupted[40] = corrupted[40]! ^ 0xff;
+							return { ...s, encryptedShare: corrupted };
+						}
 						return s;
 					});
 					updates.push({ ...res.publicUpdate!, payload: { shares: badShares } });
@@ -968,21 +1026,21 @@ describe('Vinz DKG', () => {
 			}
 			sharedState = applyDKGUpdates(sharedState, updates);
 
-			// Verification for p0 should fail (first bad share found)
+			// Verification for p0 should fail (first bad share found — decryption failure)
 			const stateView = createDKGStateView(deal, sharedState);
-			const result = computeKeyholderUpdate(privateStates[deal.terms.participantIds[0]!]!, deal, stateView);
+			const result = await computeKeyholderUpdate(privateStates[deal.terms.participantIds[0]!]!, deal, stateView);
 			const payload = result.publicUpdate?.payload as VerifySharesPayload;
 			expect(payload.verified).to.be.false;
-			expect(payload.reason).to.contain('does not match commitment');
+			expect(payload.reason).to.contain(deal.terms.participantIds[1]!);
 		});
 
 		it('should be idempotent when participant posts commitments twice', async () => {
-			const deal = await genDKGTerms(3, 2);
-			const state = initializeKeyholderPrivateState(deal.terms.participantIds[0]!, deal);
+			const { deal, sharePrivateKeys } = await genDKGTerms(3, 2);
+			const state = initializeKeyholderPrivateState(deal.terms.participantIds[0]!, deal, sharePrivateKeys[deal.terms.participantIds[0]!]!);
 			let sharedState = createEmptyDKGState(deal);
 			const stateView = createDKGStateView(deal, sharedState);
 
-			const res1 = computeKeyholderUpdate(state, deal, stateView);
+			const res1 = await computeKeyholderUpdate(state, deal, stateView);
 			expect(res1.publicUpdate?.type).to.equal(DKGActionType.PostCommitments);
 			sharedState = applyDKGUpdates(sharedState, [res1.publicUpdate]);
 
@@ -994,7 +1052,7 @@ describe('Vinz DKG', () => {
 
 			// The keyholder itself should return no update if polynomial already set
 			const stateView2 = createDKGStateView(deal, sharedState);
-			const res2 = computeKeyholderUpdate(res1.nextPrivateState!, deal, stateView2);
+			const res2 = await computeKeyholderUpdate(res1.nextPrivateState!, deal, stateView2);
 			// Should be NoAction (waiting for other commitments)
 			expect(res2.publicUpdate).to.be.null;
 		});
@@ -1039,6 +1097,7 @@ describe('Vinz DKG', () => {
 				id: 'test',
 				idNum: 1n,
 				termsHash: 'abc',
+				shareDecryptionKey: utils.randomPrivateKey(),
 				polynomial: null,
 				verifiedReceivedShares: null,
 				computedFinalShare: { id: 'test', idNum: 1n, finalShare: 42n },
@@ -1137,6 +1196,132 @@ describe('Vinz DKG', () => {
 
 			const decrypted = await decryptDataWithReconstructedKey(encrypted, key1);
 			expect(decrypted).to.equal(message);
+		});
+	});
+
+	describe('Share Encryption (ECIES per-share)', () => {
+		it('should round-trip encrypt and decrypt a share value', async () => {
+			const privKey = utils.randomPrivateKey();
+			const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+			const shareValue = utils.normPrivateKeyToScalar(utils.randomPrivateKey());
+
+			const ciphertext = await encryptShare(shareValue, pubKey);
+			expect(ciphertext).to.be.instanceOf(Uint8Array).with.lengthOf(81);
+
+			const decrypted = await decryptShare(ciphertext, privKey);
+			expect(decrypted).to.equal(shareValue);
+		});
+
+		it('should fail to decrypt with wrong private key', async () => {
+			const privKey = utils.randomPrivateKey();
+			const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+			const shareValue = utils.normPrivateKeyToScalar(utils.randomPrivateKey());
+
+			const ciphertext = await encryptShare(shareValue, pubKey);
+			const wrongKey = utils.randomPrivateKey();
+
+			try {
+				await decryptShare(ciphertext, wrongKey);
+				expect.fail('should have thrown');
+			} catch (_e) {
+				// Expected — AEAD tag mismatch or similar
+			}
+		});
+
+		it('should fail on corrupted ciphertext bytes', async () => {
+			const privKey = utils.randomPrivateKey();
+			const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+			const shareValue = utils.normPrivateKeyToScalar(utils.randomPrivateKey());
+
+			const ciphertext = await encryptShare(shareValue, pubKey);
+			const corrupted = new Uint8Array(ciphertext);
+			corrupted[50] = corrupted[50]! ^ 0xff; // Flip byte in AEAD portion
+
+			try {
+				await decryptShare(corrupted, privKey);
+				expect.fail('should have thrown');
+			} catch (_e) {
+				// Expected
+			}
+		});
+
+		it('should fail on corrupted ephemeral pubkey', async () => {
+			const privKey = utils.randomPrivateKey();
+			const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+			const shareValue = utils.normPrivateKeyToScalar(utils.randomPrivateKey());
+
+			const ciphertext = await encryptShare(shareValue, pubKey);
+			const corrupted = new Uint8Array(ciphertext);
+			corrupted[5] = corrupted[5]! ^ 0xff; // Flip byte in ephemeral pubkey
+
+			try {
+				await decryptShare(corrupted, privKey);
+				expect.fail('should have thrown');
+			} catch (_e) {
+				// Expected
+			}
+		});
+
+		it('should fail on truncated ciphertext', async () => {
+			const privKey = utils.randomPrivateKey();
+			const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+			const shareValue = utils.normPrivateKeyToScalar(utils.randomPrivateKey());
+
+			const ciphertext = await encryptShare(shareValue, pubKey);
+			const truncated = ciphertext.slice(0, 60);
+
+			try {
+				await decryptShare(truncated, privKey);
+				expect.fail('should have thrown');
+			} catch (e: any) {
+				expect(e.message).to.contain('Invalid share ciphertext length');
+			}
+		});
+
+		it('should round-trip share value 1 (minimum valid)', async () => {
+			const privKey = utils.randomPrivateKey();
+			const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+
+			const ciphertext = await encryptShare(1n, pubKey);
+			const decrypted = await decryptShare(ciphertext, privKey);
+			expect(decrypted).to.equal(1n);
+		});
+
+		it('should round-trip share value CURVE.n - 1 (maximum valid)', async () => {
+			const privKey = utils.randomPrivateKey();
+			const pubKey = Point.fromPrivateKey(privKey).toRawBytes(true);
+
+			const ciphertext = await encryptShare(CURVE.n - 1n, pubKey);
+			const decrypted = await decryptShare(ciphertext, privKey);
+			expect(decrypted).to.equal(CURVE.n - 1n);
+		});
+
+		it('should produce encrypted shares as Uint8Array in PostShares payload', async () => {
+			const { deal, sharePrivateKeys } = await genDKGTerms(3, 2);
+			const privateStates: Record<string, KeyholderPrivateState> = {};
+			deal.terms.participantIds.forEach(id => {
+				privateStates[id] = initializeKeyholderPrivateState(id, deal, sharePrivateKeys[id]!);
+			});
+			let sharedState = createEmptyDKGState(deal);
+
+			// Commitments
+			const updates: any[] = [];
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = await computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				updates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			sharedState = applyDKGUpdates(sharedState, updates);
+
+			// Shares
+			const stateView = createDKGStateView(deal, sharedState);
+			const res = await computeKeyholderUpdate(privateStates[deal.terms.participantIds[0]!]!, deal, stateView);
+			expect(res.publicUpdate?.type).to.equal(DKGActionType.PostShares);
+			const payload = res.publicUpdate?.payload as PostSharesPayload;
+			for (const share of payload.shares) {
+				expect(share.encryptedShare).to.be.instanceOf(Uint8Array).with.lengthOf(81);
+			}
 		});
 	});
 });
