@@ -2,6 +2,7 @@ import { use, expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 use(chaiAsPromised);
 import { Buffer } from 'buffer';
+import { ProjectivePoint as Point, utils, CURVE } from '@noble/secp256k1';
 import {
 	initParticipantContributionState, initParticipantVerificationState, initCommonDKGState,
 	DKGActionType, calculateCompositePublicKey, encryptData, reconstructPrivateKey, decryptDataWithReconstructedKey,
@@ -13,7 +14,7 @@ import type {
 	CommonDKGState, CommitmentsUpdate, SharesUpdate, VerificationUpdate, RevealShareUpdate,
 	KeyholderPrivateState, ComputationResult, DKGDeal,
 	PostCommitmentsPayload, PostSharesPayload, VerifySharesPayload,
-	EncryptedShare
+	EncryptedShare, RevealedShare
 } from '../src/index.js';
 import { bigintToBytes, evaluatePolynomial, lagrangeInterpolateAtZero } from '../src/helpers.js';
 
@@ -102,6 +103,78 @@ function applyDKGUpdates(
 	return nextState;
 }
 
+
+/** Runs a full DKG and returns the resulting state for further testing. */
+async function runFullDKG(n: number, threshold: number) {
+	const deal = await genDKGTerms(n, threshold);
+	const privateStates: Record<string, KeyholderPrivateState> = {};
+	deal.terms.participantIds.forEach(id => {
+		privateStates[id] = initializeKeyholderPrivateState(id, deal);
+	});
+	let sharedState = createEmptyDKGState(deal);
+	let updates: any[] = [];
+
+	// Commitments
+	for (const id of deal.terms.participantIds) {
+		const stateView = createDKGStateView(deal, sharedState);
+		const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+		updates.push(res.publicUpdate);
+		privateStates[id] = res.nextPrivateState!;
+	}
+	sharedState = applyDKGUpdates(sharedState, updates);
+	updates = [];
+
+	// Shares
+	for (const id of deal.terms.participantIds) {
+		const stateView = createDKGStateView(deal, sharedState);
+		const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+		updates.push(res.publicUpdate);
+		privateStates[id] = res.nextPrivateState!;
+	}
+	sharedState = applyDKGUpdates(sharedState, updates);
+	updates = [];
+
+	// Verification
+	const successfulIds: string[] = [];
+	for (const id of deal.terms.participantIds) {
+		const stateView = createDKGStateView(deal, sharedState);
+		const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+		updates.push(res.publicUpdate);
+		if (res.publicUpdate?.type === DKGActionType.VerifyShares && (res.publicUpdate.payload as VerifySharesPayload).verified) {
+			successfulIds.push(id);
+		}
+		privateStates[id] = res.nextPrivateState!;
+	}
+	sharedState = applyDKGUpdates(sharedState, updates);
+
+	// Public Key
+	const finalStateView = createDKGStateView(deal, sharedState);
+	const compositePublicKey = calculateCompositePublicKey(finalStateView);
+	sharedState.commonState.compositePublicKey = compositePublicKey;
+
+	return { deal, privateStates, sharedState, successfulIds, compositePublicKey };
+}
+
+/** Reveals shares for given IDs and returns revealed share data. */
+function revealShares(
+	privateStates: Record<string, KeyholderPrivateState>,
+	deal: Readonly<DKGDeal>,
+	sharedState: TestDKGSharedState,
+	revealingIds: string[]
+): { sharedState: TestDKGSharedState; revealedShares: RevealedShare[] } {
+	const revealUpdates: RevealShareUpdate[] = [];
+	for (const id of revealingIds) {
+		const res = computeRevealShareUpdate(privateStates[id]!);
+		revealUpdates.push(res.publicUpdate!);
+	}
+	sharedState = applyDKGUpdates(sharedState, revealUpdates);
+	const stateView = createDKGStateView(deal, sharedState);
+	const revealedShares: RevealedShare[] = revealingIds.map(id => {
+		const data = stateView.commonState.revealedSharesForDecryption[id]!;
+		return { idNum: data.idNum, share: data.share };
+	});
+	return { sharedState, revealedShares };
+}
 
 // --- Unit Tests ---
 
@@ -641,6 +714,371 @@ describe('Vinz DKG', () => {
 			expect(reconstructedPrivKey).to.be.instanceOf(Uint8Array).with.lengthOf(32);
 
 			const decrypted = await decryptDataWithReconstructedKey(encrypted, reconstructedPrivKey);
+			expect(decrypted).to.equal(message);
+		});
+	});
+
+	describe('Edge Cases', () => {
+		it('should work with threshold=1 (single participant can reconstruct)', async () => {
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(3, 1);
+			expect(successfulIds).to.have.lengthOf(3);
+			expect(compositePublicKey).to.be.instanceOf(Uint8Array).with.lengthOf(33);
+
+			const message = 'threshold-1 test';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			// Any single participant should be able to reconstruct
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, [successfulIds[0]!]);
+			const privKey = reconstructPrivateKey(revealedShares, deal.terms.threshold);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, privKey);
+			expect(decrypted).to.equal(message);
+		});
+
+		it('should work with threshold=n (all participants required)', async () => {
+			const n = 4;
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(n, n);
+			expect(successfulIds).to.have.lengthOf(n);
+
+			const message = 'all-required test';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			// All participants must reveal
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, successfulIds);
+			const privKey = reconstructPrivateKey(revealedShares, deal.terms.threshold);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, privKey);
+			expect(decrypted).to.equal(message);
+		});
+
+		it('should work with n=1, t=1 (single participant)', async () => {
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(1, 1);
+			expect(successfulIds).to.have.lengthOf(1);
+
+			const message = 'solo participant';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, successfulIds);
+			const privKey = reconstructPrivateKey(revealedShares, deal.terms.threshold);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, privKey);
+			expect(decrypted).to.equal(message);
+		});
+
+		it('should work with large n=20 participants', async function () {
+			this.timeout(30000);
+			const n = 20;
+			const threshold = 10;
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(n, threshold);
+			expect(successfulIds).to.have.lengthOf(n);
+			expect(compositePublicKey).to.be.instanceOf(Uint8Array).with.lengthOf(33);
+
+			const message = 'large group test';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			const revealingIds = successfulIds.slice(0, threshold);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
+			const privKey = reconstructPrivateKey(revealedShares, deal.terms.threshold);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, privKey);
+			expect(decrypted).to.equal(message);
+		});
+
+		it('should deduplicate participant IDs in createDKGTerms', async () => {
+			const deal = await createDKGTerms(2, ['alice', 'bob', 'alice', 'bob', 'charlie']);
+			expect(deal.terms.participantIds).to.have.lengthOf(3);
+			expect(deal.terms.participantIds).to.deep.equal(['alice', 'bob', 'charlie']);
+		});
+	});
+
+	describe('Error Paths', () => {
+		it('should return null from computeKeyholderUpdate with mismatched termsHash', async () => {
+			const deal1 = await createDKGTerms(2, ['alice', 'bob', 'charlie']);
+			const deal2 = await createDKGTerms(2, ['alice', 'bob', 'dave']);
+			const state = initializeKeyholderPrivateState('alice', deal1);
+			const sharedState = createEmptyDKGState(deal2);
+			const stateView = createDKGStateView(deal2, sharedState);
+
+			// Private state termsHash (from deal1) won't match deal2's termsHash
+			const result = computeKeyholderUpdate(state, deal2, stateView);
+			expect(result.nextPrivateState).to.be.null;
+			expect(result.publicUpdate).to.be.null;
+		});
+
+		it('should return null from computeKeyholderUpdate when keyholder already in error state', async () => {
+			const deal = await genDKGTerms(3, 2);
+			const state = initializeKeyholderPrivateState(deal.terms.participantIds[0]!, deal);
+			state.error = 'previous fatal error';
+			const sharedState = createEmptyDKGState(deal);
+			const stateView = createDKGStateView(deal, sharedState);
+
+			const result = computeKeyholderUpdate(state, deal, stateView);
+			expect(result.publicUpdate).to.be.null;
+			expect(result.nextPrivateState).to.exist;
+			expect(result.nextPrivateState?.error).to.equal('previous fatal error');
+		});
+
+		it('should throw from reconstructPrivateKey with fewer than threshold shares', async () => {
+			const { deal, privateStates, sharedState, successfulIds } = await runFullDKG(5, 3);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, [successfulIds[0]!]);
+
+			expect(() => reconstructPrivateKey(revealedShares, deal.terms.threshold)).to.throw('Insufficient shares');
+		});
+
+		it('should throw from reconstructPrivateKey with duplicate share IDs', async () => {
+			const { deal, privateStates, sharedState, successfulIds } = await runFullDKG(5, 3);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, successfulIds.slice(0, 3));
+			// Duplicate the first share in place of the second
+			const duped = [revealedShares[0]!, revealedShares[0]!, revealedShares[2]!];
+			expect(() => reconstructPrivateKey(duped, deal.terms.threshold)).to.throw('duplicate x value');
+		});
+
+		it('should throw from decryptDataWithReconstructedKey with truncated ciphertext', async () => {
+			const { compositePublicKey } = await runFullDKG(3, 2);
+			const encrypted = await encryptData('test', compositePublicKey!);
+			// Truncate to less than 33 bytes (ephemeral pubkey size)
+			const truncated = encrypted.slice(0, 10);
+
+			await expect(decryptDataWithReconstructedKey(truncated, new Uint8Array(32))).to.be.rejected;
+		});
+
+		it('should encrypt and decrypt an empty message', async () => {
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(3, 2);
+			const encrypted = await encryptData('', compositePublicKey!);
+			// Encrypted should just be the 33-byte ephemeral pubkey with no ciphertext bytes
+			expect(encrypted).to.have.lengthOf(33);
+
+			const revealingIds = successfulIds.slice(0, 2);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
+			const privKey = reconstructPrivateKey(revealedShares, deal.terms.threshold);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, privKey);
+			expect(decrypted).to.equal('');
+		});
+
+		it('should throw from encryptData with invalid public key', async () => {
+			const badPubKey = new Uint8Array(33).fill(0xFF);
+			await expect(encryptData('test', badPubKey)).to.be.rejected;
+		});
+
+		it('should throw from bigintToBytes when bigint is too large', () => {
+			const tooBig = 2n ** 256n; // Exceeds 32 bytes
+			expect(() => bigintToBytes(tooBig)).to.throw('too large');
+		});
+
+		it('should throw from lagrangeInterpolateAtZero with duplicate x values', () => {
+			const points = [{ x: 1n, y: 5n }, { x: 1n, y: 7n }];
+			expect(() => lagrangeInterpolateAtZero(points, 101n)).to.throw('duplicate x value');
+		});
+
+		it('should throw from lagrangeInterpolateAtZero with zero points', () => {
+			expect(() => lagrangeInterpolateAtZero([], 101n)).to.throw('zero points');
+		});
+	});
+
+	describe('Adversarial Scenarios', () => {
+		it('should detect when multiple participants submit bad shares', async () => {
+			const deal = await genDKGTerms(4, 3);
+			const privateStates: Record<string, KeyholderPrivateState> = {};
+			deal.terms.participantIds.forEach(id => {
+				privateStates[id] = initializeKeyholderPrivateState(id, deal);
+			});
+			let sharedState = createEmptyDKGState(deal);
+			let updates: any[] = [];
+
+			// Commitments
+			for (const id of deal.terms.participantIds) {
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				updates.push(res.publicUpdate);
+				privateStates[id] = res.nextPrivateState!;
+			}
+			sharedState = applyDKGUpdates(sharedState, updates);
+			updates = [];
+
+			// Shares — p1 and p2 send corrupted shares to p0
+			for (let i = 0; i < deal.terms.participantIds.length; i++) {
+				const id = deal.terms.participantIds[i]!;
+				const stateView = createDKGStateView(deal, sharedState);
+				const res = computeKeyholderUpdate(privateStates[id]!, deal, stateView);
+				if (i === 1 || i === 2) {
+					const payload = res.publicUpdate!.payload as PostSharesPayload;
+					const badShares = payload.shares.map((s: EncryptedShare, j: number) => {
+						if (j === 0) return { ...s, encryptedShare: s.encryptedShare + 99n };
+						return s;
+					});
+					updates.push({ ...res.publicUpdate!, payload: { shares: badShares } });
+				} else {
+					updates.push(res.publicUpdate);
+				}
+				privateStates[id] = res.nextPrivateState!;
+			}
+			sharedState = applyDKGUpdates(sharedState, updates);
+
+			// Verification for p0 should fail (first bad share found)
+			const stateView = createDKGStateView(deal, sharedState);
+			const result = computeKeyholderUpdate(privateStates[deal.terms.participantIds[0]!]!, deal, stateView);
+			const payload = result.publicUpdate?.payload as VerifySharesPayload;
+			expect(payload.verified).to.be.false;
+			expect(payload.reason).to.contain('does not match commitment');
+		});
+
+		it('should be idempotent when participant posts commitments twice', async () => {
+			const deal = await genDKGTerms(3, 2);
+			const state = initializeKeyholderPrivateState(deal.terms.participantIds[0]!, deal);
+			let sharedState = createEmptyDKGState(deal);
+			const stateView = createDKGStateView(deal, sharedState);
+
+			const res1 = computeKeyholderUpdate(state, deal, stateView);
+			expect(res1.publicUpdate?.type).to.equal(DKGActionType.PostCommitments);
+			sharedState = applyDKGUpdates(sharedState, [res1.publicUpdate]);
+
+			// Apply again — should be ignored by applyDKGUpdates
+			const stateBeforeDouble = { ...sharedState };
+			sharedState = applyDKGUpdates(sharedState, [res1.publicUpdate]);
+			expect(sharedState.participantContributions[deal.terms.participantIds[0]!]!.commitments)
+				.to.deep.equal(stateBeforeDouble.participantContributions[deal.terms.participantIds[0]!]!.commitments);
+
+			// The keyholder itself should return no update if polynomial already set
+			const stateView2 = createDKGStateView(deal, sharedState);
+			const res2 = computeKeyholderUpdate(res1.nextPrivateState!, deal, stateView2);
+			// Should be NoAction (waiting for other commitments)
+			expect(res2.publicUpdate).to.be.null;
+		});
+
+		it('should reconstruct correctly with exactly threshold shares', async () => {
+			const n = 5;
+			const threshold = 3;
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(n, threshold);
+
+			const message = 'exact threshold';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			// Exactly threshold shares
+			const revealingIds = successfulIds.slice(0, threshold);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
+			expect(revealedShares).to.have.lengthOf(threshold);
+			const privKey = reconstructPrivateKey(revealedShares, threshold);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, privKey);
+			expect(decrypted).to.equal(message);
+		});
+
+		it('should reconstruct correctly with more than threshold shares', async () => {
+			const n = 5;
+			const threshold = 3;
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(n, threshold);
+
+			const message = 'excess shares';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			// More than threshold shares
+			const revealingIds = successfulIds.slice(0, threshold + 1);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
+			expect(revealedShares).to.have.lengthOf(threshold + 1);
+			// reconstructPrivateKey internally slices to threshold
+			const privKey = reconstructPrivateKey(revealedShares, threshold);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, privKey);
+			expect(decrypted).to.equal(message);
+		});
+
+		it('should fail RevealShare if keyholder has a prior error', () => {
+			const state: KeyholderPrivateState = {
+				id: 'test',
+				idNum: 1n,
+				termsHash: 'abc',
+				polynomial: null,
+				verifiedReceivedShares: null,
+				computedFinalShare: { id: 'test', idNum: 1n, finalShare: 42n },
+				error: 'something went wrong'
+			};
+			const result = computeRevealShareUpdate(state);
+			expect(result.publicUpdate).to.be.null;
+			expect(result.error).to.contain('prior error');
+		});
+	});
+
+	describe('Cryptographic Correctness', () => {
+		it('should reconstruct the same key from all C(n,t) subsets (n=4, t=2)', async function () {
+			this.timeout(15000);
+			const n = 4;
+			const threshold = 2;
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(n, threshold);
+			expect(successfulIds).to.have.lengthOf(n);
+
+			// Reveal all shares once
+			const allRevealingIds = successfulIds;
+			const { revealedShares: allShares } = revealShares(privateStates, deal, sharedState, allRevealingIds);
+
+			// Generate all C(4,2) = 6 subsets
+			const subsets: RevealedShare[][] = [];
+			for (let i = 0; i < n; i++) {
+				for (let j = i + 1; j < n; j++) {
+					subsets.push([allShares[i]!, allShares[j]!]);
+				}
+			}
+			expect(subsets).to.have.lengthOf(6);
+
+			// All subsets should reconstruct the same private key
+			const keys = subsets.map(subset => reconstructPrivateKey(subset, threshold));
+			const referenceKey = keys[0]!;
+			for (let i = 1; i < keys.length; i++) {
+				expect(Buffer.from(keys[i]!)).to.deep.equal(Buffer.from(referenceKey));
+			}
+
+			// Verify encrypt/decrypt with the reconstructed key
+			const message = 'subset correctness test';
+			const encrypted = await encryptData(message, compositePublicKey!);
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, referenceKey);
+			expect(decrypted).to.equal(message);
+		});
+
+		it('should produce a composite public key equal to G * reconstructed_private_key', async () => {
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(5, 3);
+			expect(compositePublicKey).to.exist;
+
+			const revealingIds = successfulIds.slice(0, deal.terms.threshold);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
+			const privKeyBytes = reconstructPrivateKey(revealedShares, deal.terms.threshold);
+
+			// G * privKey should equal the composite public key
+			const privKeyScalar = utils.normPrivateKeyToScalar(privKeyBytes);
+			const derivedPubKey = Point.BASE.multiply(privKeyScalar).toRawBytes(true);
+			expect(Buffer.from(derivedPubKey)).to.deep.equal(Buffer.from(compositePublicKey!));
+		});
+
+		it('should not reconstruct correct key with fewer than threshold shares', async () => {
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(5, 3);
+
+			const message = 'cannot decrypt this';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			// Only 2 shares for threshold=3
+			const revealingIds = successfulIds.slice(0, 2);
+			const { revealedShares } = revealShares(privateStates, deal, sharedState, revealingIds);
+
+			// reconstructPrivateKey with threshold=2 will reconstruct a *wrong* key
+			// (using only 2 points to interpolate a degree-2 polynomial)
+			const wrongPrivKey = reconstructPrivateKey(revealedShares, 2);
+
+			// The wrong key should NOT decrypt correctly
+			const wrongDecrypted = await decryptDataWithReconstructedKey(encrypted, wrongPrivKey);
+			expect(wrongDecrypted).to.not.equal(message);
+		});
+
+		it('should reconstruct correctly with different subsets of threshold=3 from n=5', async () => {
+			const { deal, privateStates, sharedState, successfulIds, compositePublicKey } = await runFullDKG(5, 3);
+
+			const message = 'multi-subset test';
+			const encrypted = await encryptData(message, compositePublicKey!);
+
+			// Reveal all shares
+			const { revealedShares: allShares } = revealShares(privateStates, deal, sharedState, successfulIds);
+
+			// Try first 3 and last 3
+			const subset1 = allShares.slice(0, 3);
+			const subset2 = allShares.slice(2, 5);
+
+			const key1 = reconstructPrivateKey(subset1, 3);
+			const key2 = reconstructPrivateKey(subset2, 3);
+
+			expect(Buffer.from(key1)).to.deep.equal(Buffer.from(key2));
+
+			const decrypted = await decryptDataWithReconstructedKey(encrypted, key1);
 			expect(decrypted).to.equal(message);
 		});
 	});
