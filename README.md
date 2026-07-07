@@ -3,6 +3,8 @@
 > Vinz Clortho — The Keymaster.
 > Threshold cryptography for the [Optimystic](https://github.com/gotchoices) / Sereus ecosystem.
 
+TODO: Generate tickets for docs/review.html items
+
 Vinz implements Distributed Key Generation (DKG) using Feldman's Verifiable Secret Sharing over secp256k1. A group of participants collaboratively generates a shared public key — no single participant ever holds the corresponding private key. A configurable threshold of participants can later cooperate to reconstruct the key or perform cryptographic operations.
 
 ## Packages

@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vinz Code Review — 2026-07-06</title>
+<style>
+	:root {
+		--bg: #ffffff; --fg: #1a1a1a; --muted: #666;
+		--card: #f6f7f9; --border: #d9dde3;
+		--crit: #c62828; --high: #d84315; --med: #b58900; --low: #2e7d32; --info: #1565c0;
+		--code-bg: #eef1f4;
+	}
+	@media (prefers-color-scheme: dark) {
+		:root {
+			--bg: #14161a; --fg: #e4e6ea; --muted: #9aa0a8;
+			--card: #1d2026; --border: #32363e;
+			--crit: #ef5350; --high: #ff8a65; --med: #d4b106; --low: #81c784; --info: #64b5f6;
+			--code-bg: #24282f;
+		}
+	}
+	* { box-sizing: border-box; }
+	body {
+		margin: 0 auto; padding: 2rem 1.25rem 4rem; max-width: 60rem;
+		font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+		background: var(--bg); color: var(--fg);
+	}
+	h1 { font-size: 1.7rem; margin: 0 0 .25rem; }
+	h2 { font-size: 1.25rem; margin: 2.5rem 0 .75rem; border-bottom: 1px solid var(--border); padding-bottom: .35rem; }
+	h3 { font-size: 1.02rem; margin: 0; }
+	p.sub { color: var(--muted); margin-top: 0; }
+	code, pre {
+		font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+		font-size: .875em; background: var(--code-bg); border-radius: 4px;
+	}
+	code { padding: .1em .35em; }
+	pre { padding: .75rem 1rem; overflow-x: auto; line-height: 1.45; }
+	pre code { background: none; padding: 0; }
+	.finding {
+		background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+		padding: 1rem 1.15rem; margin: .8rem 0;
+	}
+	.finding header { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; margin-bottom: .4rem; }
+	.badge {
+		font-size: .72rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+		padding: .15em .55em; border-radius: 999px; color: #fff; white-space: nowrap;
+	}
+	.badge.crit { background: var(--crit); }
+	.badge.high { background: var(--high); }
+	.badge.med  { background: var(--med); color: #1a1a1a; }
+	.badge.low  { background: var(--low); }
+	.badge.info { background: var(--info); }
+	.loc { color: var(--muted); font-size: .82rem; font-family: ui-monospace, Consolas, monospace; }
+	.finding p { margin: .45rem 0; }
+	.finding p:last-child { margin-bottom: 0; }
+	table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+	th, td { border: 1px solid var(--border); padding: .45rem .7rem; text-align: left; vertical-align: top; }
+	th { background: var(--card); }
+	ul { padding-left: 1.4rem; }
+	.verdict { border-left: 4px solid var(--info); padding: .6rem 1rem; background: var(--card); border-radius: 0 8px 8px 0; }
+	.overflow { overflow-x: auto; }
+</style>
+</head>
+<body>
+
+<h1>Vinz Code Review</h1>
+<p class="sub">Full-source review of <code>@gotchoices/vinz</code> — 2026-07-06. Scope: all of <code>packages/vinz/src</code>, the test suite, package metadata, and design docs.</p>
+
+<div class="verdict">
+<p><strong>Overall verdict:</strong> This is a well-structured library. The stateless compute-and-return architecture is genuinely good — it cleanly separates protocol math from storage/transport, the module boundaries are sensible, documentation is unusually thorough, and the test suite (adversarial cases, subset-correctness, AEAD tampering) is above average. The findings below are mostly hardening and consolidation, with <strong>one protocol-level correctness gap (V1)</strong> that should be fixed before anything depends on reconstruction.</p>
+</div>
+
+<h2>Severity summary</h2>
+<div class="overflow">
+<table>
+	<tr><th>ID</th><th>Severity</th><th>Finding</th></tr>
+	<tr><td>V1</td><td>Critical</td><td>Commitment count never validated against threshold — degree-inflation attack silently corrupts reconstruction</td></tr>
+	<tr><td>V2</td><td>High</td><td>Lost-update crash hazard: polynomial discarded before shares are durably in shared state</td></tr>
+	<tr><td>V3</td><td>High</td><td>Terms hash is ambiguous: <code>join('|')</code> allows colliding participant lists</td></tr>
+	<tr><td>V4</td><td>Medium</td><td>Schnorr PoK challenge lacks session/identity binding</td></tr>
+	<tr><td>V5</td><td>Medium</td><td>Fatal-error paths discard the error message they just composed</td></tr>
+	<tr><td>V6</td><td>Medium</td><td><code>createDKGTerms</code> silently drops duplicate IDs — including conflicting public keys</td></tr>
+	<tr><td>V7</td><td>Medium</td><td>Attacker-controlled <code>id</code>/<code>idNum</code> fields in payloads are never cross-checked</td></tr>
+	<tr><td>D1</td><td>Design</td><td>Two near-identical ECIES implementations; no KDF domain separation</td></tr>
+	<tr><td>D2</td><td>Design</td><td>All-or-nothing verification — no per-dealer verdicts, no complaint/disqualification path</td></tr>
+	<tr><td>D3</td><td>Design</td><td>Decryption requires reassembling the private key, which destroys threshold security at the moment of use</td></tr>
+	<tr><td>D4</td><td>Design</td><td>No serialization helpers for <code>KeyholderPrivateState</code> (Map/bigint/Uint8Array)</td></tr>
+	<tr><td>D5</td><td>Design</td><td><code>console.warn</code> in library code</td></tr>
+	<tr><td>P1–P3</td><td>Perf</td><td>Batch share verification, dual-scalar multiplication, Horner form</td></tr>
+	<tr><td>C1–C8</td><td>Cleanliness</td><td>Stale comments, dead enum member, <code>any</code> casts, unnecessary dynamic import, test DRY, etc.</td></tr>
+</table>
+</div>
+
+<h2>Correctness &amp; security</h2>
+
+<div class="finding">
+<header><span class="badge crit">Critical</span><h3>V1 — Commitment count is never validated: degree-inflation attack</h3></header>
+<p class="loc">dkg-keyholder.ts:129 (<code>verifyReceivedShare</code>), dkg-keyholder.ts:285–352 (VerifyShares)</p>
+<p><code>verifyReceivedShare</code> derives the polynomial degree from the <em>attacker-supplied</em> array: <code>const t = senderCommitments.commitments.length</code>. Nothing in Phase&nbsp;3 checks that this equals <code>deal.terms.threshold</code>.</p>
+<p><strong>Attack:</strong> a malicious dealer generates a degree-<code>t'&minus;1</code> polynomial with <code>t' &gt; t</code>, posts <code>t'</code> commitments, and distributes matching shares. Every recipient's verification equation holds (it's checked against all <code>t'</code> commitments), the PoK on <code>C₀</code> is valid, and <code>calculateCompositePublicKey</code> still yields <code>G·P(0)</code>. But the aggregate final shares now lie on a polynomial of degree <code>&gt; t&minus;1</code>, so Lagrange interpolation with <code>t</code> shares produces a <em>different key per subset</em> — none matching the composite public key. Anything encrypted to that key is permanently unrecoverable, and the failure only surfaces at reveal time with no attribution to the attacker. The DKG "succeeds" with all-green verifications.</p>
+<p><strong>Fix (small):</strong> in the VerifyShares phase, alongside the PoK check, require <code>senderCommitments.commitments.length === deal.terms.threshold</code> (exact equality — fewer is also malformed) and fail verification with an attributed reason otherwise. Add an adversarial test posting <code>t+1</code> commitments.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge high">High</span><h3>V2 — Polynomial discarded before shares are durably published: stuck-keyholder hazard</h3></header>
+<p class="loc">dkg-keyholder.ts:277–279, dkg-keyholder.ts:251–253</p>
+<p>PostShares sets <code>nextPrivateState.polynomial = null</code> as secret hygiene — good instinct. But the caller receives <code>{ publicUpdate, nextPrivateState }</code> and must do two separate things: broadcast the update and persist the private state. If the private state is persisted but the broadcast is lost (crash, network failure — exactly the environments this library targets), the next invocation determines <code>PostShares</code> again (shares absent from the view), finds <code>polynomial === null</code>, and hits the fatal <code>"Polynomial not available for share calculation"</code> path. The keyholder is permanently bricked and the whole DKG must restart.</p>
+<p><strong>Options, in order of preference:</strong></p>
+<ul>
+	<li>Keep the polynomial until the keyholder's own shares are <em>observed in the state view</em>; discard it in the first subsequent call that sees them. Slightly longer exposure window, categorically removes the failure mode.</li>
+	<li>Or: return the encrypted shares idempotently — since ciphertexts are already in the update, cache them in private state instead of the polynomial (they're public data; strictly less sensitive).</li>
+	<li>At minimum: document loudly that <code>publicUpdate</code> must be durably applied <em>before or atomically with</em> persisting <code>nextPrivateState</code>. Right now nothing in README/docs says this, and the natural implementation order (persist private first, then broadcast) is the dangerous one.</li>
+</ul>
+<p>The same recovery analysis applies to Phase&nbsp;1 (commitments posted, private state lost → stuck). That one is inherent to a secret-holding design and just needs documenting.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge high">High</span><h3>V3 — Terms hash is ambiguous under crafted participant IDs</h3></header>
+<p class="loc">dkg-terms.ts:30 (<code>calculateTermsHash</code>)</p>
+<p>IDs are hashed as <code>participantIds.join('|')</code>. The participant count is included, but two different 2-participant lists still collide: <code>["a|b", "c"]</code> and <code>["a", "b|c"]</code> both encode as <code>"a|b|c"</code> with <code>n=2</code>. Public keys are keyed by ID, so an attacker who controls registration can complete the collision by registering the same key bytes. The terms hash is the session identifier that everything else binds to (share session binding, private-state consistency) — it must be injective.</p>
+<p><strong>Fix:</strong> length-prefix every variable-length field (4-byte BE length before each ID's UTF-8 bytes), and add a domain-separation/version tag as the first hashed bytes (e.g. <code>"vinz/terms/v1"</code>). The version tag also future-proofs the format — today there is no way to evolve the hash preimage without silent cross-version collisions. Alternatively (and arguably cleaner per the AGENTS "no half-baked parsers/encoders" spirit): reject <code>'|'</code> — or better, define an allowed ID alphabet — in <code>createDKGTerms</code>, and still add the version tag.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge med">Medium</span><h3>V4 — Schnorr PoK challenge lacks context binding</h3></header>
+<p class="loc">helpers.ts:51–52, helpers.ts:70–71</p>
+<p>The Fiat-Shamir challenge is <code>e = H(C₀ ‖ R)</code>. Standard practice for DKG proofs-of-possession (e.g. FROST KeyGen, BIP-340 style) binds the prover identity and session context: <code>e = H(tag ‖ termsHash ‖ participantId ‖ C₀ ‖ R)</code>. Without it, a proof is replayable across sessions for the same <code>C₀</code>, and the "swapped proof" test only fails because the commitments happen to differ. Practical exploitation is limited (a replayer still can't produce valid shares for a copied <code>C₀</code>), but this is cheap, standard hygiene — and it composes with the domain-separation work in V3/D1. Note the current <code>e === 0n</code> and <code>s === 0n</code> special cases in <code>verifySchnorrPoK</code> are handled correctly.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge med">Medium</span><h3>V5 — Fatal-error paths compose an error message, then throw it away</h3></header>
+<p class="loc">dkg-keyholder.ts:205–213, 369–380</p>
+<pre><code>nextPrivateState.error = "Term hash mismatch";
+return { publicUpdate: null, nextPrivateState: null }; // Fatal error</code></pre>
+<p>The error is written to a copy that is then discarded — a dead store. The caller gets <code>{ null, null }</code> with no way to distinguish "terms mismatch" from "not in terms" from "computation exploded", and the docs' error-model table (<code>error</code> set <em>and</em> null returned) describes a state the caller never sees. Either return the errored private state (so the terminal-error sentinel actually persists, matching the documented model), or add an <code>error?: string</code> field to <code>ComputationResult</code>. Currently <code>reason</code> is only populated on verification failure, not on fatal paths.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge med">Medium</span><h3>V6 — Silent participant deduplication can mask key-substitution bugs</h3></header>
+<p class="loc">dkg-terms.ts:77–83</p>
+<p><code>createDKGTerms</code> silently keeps the first occurrence of a duplicated ID. If two registrations share an ID but carry <em>different public keys</em> — a registration race or an active substitution attempt — the second key is silently dropped and the deal is created as if nothing happened. For a security-critical setup function, duplicates are exceptional input, and per the project's own error philosophy ("exceptions should be exceptional") this should <strong>throw on duplicate ID</strong> — or at the very least throw when the duplicate's key differs. The existing dedup test would flip to asserting the throw.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge med">Medium</span><h3>V7 — Attacker-controlled <code>id</code>/<code>idNum</code> in payloads are never cross-checked</h3></header>
+<p class="loc">core-types.ts:13–18, core-types.ts:29–33, threshold.ts:125–130</p>
+<p><code>KeyholderCommitments.idNum</code> and <code>FinalShareData.idNum</code> travel inside broadcast payloads and are trusted downstream. Verification is safe (it uses the recipient's own derived <code>idNum</code>), but reconstruction interpolates at whatever <code>x = idNum</code> a revealer claims: a malicious revealer lying about <code>idNum</code> yields a silently wrong key (DoS discovered only when AEAD auth fails). Because the caller owns state application, the library can't intercept — so <strong>export a validation helper</strong>, e.g. <code>validateUpdate(deal, update)</code>, that checks: participant is in terms; <code>idNum</code> equals sorted-index+1; commitments length equals threshold (V1); shares array covers exactly the participant set with correct <code>sourceId</code>/<code>termsHash</code>; ciphertext lengths. Callers apply it at their storage boundary. This turns "caller assembles state correctly" from an unstated assumption into an enforced contract, and would subsume several individual checks now scattered through Phase&nbsp;3.</p>
+</div>
+
+<h2>Design</h2>
+
+<div class="finding">
+<header><span class="badge info">Design</span><h3>D1 — Unify the two ECIES implementations; add KDF domain separation</h3></header>
+<p class="loc">share-crypto.ts (whole file), threshold.ts:54–80, 144–164</p>
+<p><code>encryptShare</code>/<code>decryptShare</code> and <code>encryptData</code>/<code>decryptDataWithReconstructedKey</code> are the same ECIES construction written twice, with gratuitous format divergence:</p>
+<ul>
+	<li><code>threshold.ts</code> writes a 12-byte nonce into the wire format that is <em>always zero</em> (12 wasted bytes per message); <code>share-crypto.ts</code> correctly omits it.</li>
+	<li>Both derive the key as bare <code>SHA-256(sharedPoint)</code> with no domain separation — a share-encryption key and a data-encryption key derived from the same ECDH point would be identical. No concrete cross-protocol attack exists today, but domain tags cost nothing.</li>
+	<li>One calls <code>assertValidity()</code> after <code>fromHex</code> (redundant — noble v2 validates in <code>fromHex</code>; harmless), the other doesn't. Pick one idiom.</li>
+</ul>
+<p><strong>Suggestion:</strong> a single internal <code>ecies.ts</code> with <code>eciesSeal(pubKey, plaintext, infoTag)</code> / <code>eciesOpen(privKey, ciphertext, infoTag)</code>, key = <code>SHA-256(tag ‖ ephemeralPub ‖ sharedPoint)</code> (including the ephemeral key in the KDF input is standard ECIES practice and removes benign-malleability concerns), no nonce on the wire. <code>share-crypto</code> and <code>threshold</code> become thin wrappers with tags like <code>"vinz/share/v1"</code> and <code>"vinz/data/v1"</code>. Since backward compatibility is explicitly not a constraint yet, now is the time. Optionally pass <code>termsHash ‖ sourceId ‖ targetId</code> as AEAD associated data for shares — it gives cryptographic (not just label-level) attribution when a relayer swaps ciphertexts between slots.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge info">Design</span><h3>D2 — All-or-nothing verification: one bad dealer bricks the whole DKG anonymously-ish</h3></header>
+<p class="loc">dkg-keyholder.ts:285–366, dkg-state.ts:13–18</p>
+<p>Phase&nbsp;3 breaks on the first bad share and publishes a single boolean verdict. Consequences: (a) only the first offender is reported even if several dealers misbehaved (the test suite documents this); (b) honest received shares are discarded; (c) the only remedy is restarting the entire DKG with a new deal. Classic Feldman/Pedersen DKGs (GJKR) run a complaint round: per-dealer verdicts, then a qualified set <code>QUAL</code> of non-disqualified dealers whose contributions define the key.</p>
+<p>A full complaint protocol may be out of scope, but a cheap structural upgrade fits the current architecture: make <code>VerifySharesPayload</code> carry <code>verdicts: Record&lt;sourceId, { ok: boolean; reason?: string }&gt;</code> (don't <code>break</code>; evaluate every dealer). The aggregate boolean stays derivable. This gives orchestrators the evidence to exclude offenders on retry, and is the prerequisite for any future QUAL-set continuation. Also note: the errored-keyholder terminal state plus restart-only recovery means a flaky participant is indistinguishable from a malicious one at the protocol level — per-dealer verdicts help there too.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge info">Design</span><h3>D3 — Reconstruction-based decryption collapses threshold security at time of use</h3></header>
+<p class="loc">threshold.ts:118–164, docs/vinz.md "Post-DKG"</p>
+<p>The current decrypt flow is: reveal <code>t</code> final shares publicly → interpolate the master private key → decrypt. Whoever performs reconstruction (and everyone who can read <code>revealedSharesForDecryption</code>) learns the master key <em>forever</em> — after one decryption, the threshold property is gone for that key. For a one-shot escrow-release scheme this is fine (and may be the intent), but the doc frames Vinz as general threshold cryptography.</p>
+<p><strong>The good news:</strong> for this exact ECIES construction, true threshold decryption is a small delta and needs no new cryptography. Each participant computes a <em>partial decryption</em> of the ciphertext's ephemeral point <code>E</code>: <code>D_i = S_i · E</code> (a point, revealing neither <code>S_i</code> nor the master key). The combiner computes <code>sk·E = Σ λ_i · D_i</code> with Lagrange coefficients in the exponent, then derives the AEAD key. The master key is never assembled; the shares stay reusable across unlimited decryptions. Suggested API: <code>computePartialDecryption(privateState, ciphertext)</code> + <code>combinePartialDecryptions(partials, ciphertext)</code>. (Verifiable partials — DLEQ proofs against <code>G·S_i</code>, which is publicly computable from the commitments — can come later.) Keep reveal/reconstruct as the explicit "destroy the key on purpose" path. This is the single highest-leverage design improvement available.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge info">Design</span><h3>D4 — <code>KeyholderPrivateState</code> has no serialization story</h3></header>
+<p class="loc">dkg-keyholder.ts:13–22</p>
+<p>The architecture makes the caller responsible for securely persisting private state, but the state contains <code>bigint</code>, <code>bigint[]</code>, <code>Map&lt;string, bigint&gt;</code>, and <code>Uint8Array</code> — none of which survive <code>JSON.stringify</code>. Every embedder will hand-roll (and subtly botch) the same codec. Export <code>serializePrivateState(state): Uint8Array</code> / <code>deserializePrivateState(bytes)</code> — fixed-width big-endian scalars via the existing <code>bigintToBytes</code>, no new dependencies, cross-platform. Same applies (less urgently) to public payloads if callers transport them as JSON.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge info">Design</span><h3>D5 — <code>console.warn</code> in library code</h3></header>
+<p class="loc">dkg-terms.ts:91–93</p>
+<p>A stateless embeddable library shouldn't write to the console (may not exist / may be redirected in RN, workers, smart-contract-adjacent runtimes; it's also a hidden side effect in an otherwise pure function). The <code>threshold === 1</code> concern is legitimate — surface it structurally instead: either require an explicit opt-in (<code>createDKGTerms(threshold, participants, { allowThresholdOne: true })</code>, throwing otherwise) or return the warning in the result. The opt-in flag is the strongest form: it makes the caller's code self-documenting at the call site.</p>
+</div>
+
+<h2>Performance</h2>
+<p class="sub">Nothing here is a hot-path problem at typical n (≤ a few dozen); noted for larger deployments. Phase&nbsp;3 is the dominant cost: O(n·t) point multiplications per verifier, O(n²·t) network-wide.</p>
+
+<div class="finding">
+<header><span class="badge low">Perf</span><h3>P1 — Batch share verification (biggest win)</h3></header>
+<p class="loc">dkg-keyholder.ts:323–352</p>
+<p>Instead of verifying each of the <code>n</code> received shares separately, first check the aggregate: <code>G · (Σ_i s_ij)  ==  Σ_i Σ_k C_ik · j^k</code> — the inner sums over dealers can share the <code>j^k</code> powers, and the whole check is one scalar-mult on the left plus <code>n·t</code> additions-with-shared-multiplications on the right. If the aggregate holds (the overwhelmingly common case), all shares are valid and the final share <code>S_j</code> is already computed; only on failure fall back to per-dealer checks for attribution. Cuts happy-path Phase&nbsp;3 roughly <code>n</code>-fold. (Even better with random linear combination weights to prevent crafted cancellation between dealers — use per-verification random scalars.)</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Perf</span><h3>P2 — Use dual-scalar multiplication for public verifications</h3></header>
+<p class="loc">helpers.ts:76–82, dkg-keyholder.ts:137–159</p>
+<p><code>verifySchnorrPoK</code> computes <code>G·s + C₀·e</code> as two constant-time multiplications plus an add. All operands are public, so noble's <code>multiplyAndAddUnsafe</code> (Strauss/Shamir trick) is both safe and ~40% faster. Same applies inside share verification's commitment evaluation.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Perf</span><h3>P3 — Minor arithmetic cleanups</h3></header>
+<p class="loc">helpers.ts:110–119, helpers.ts:5–15</p>
+<p><code>evaluatePolynomial</code> maintains a running <code>xPower</code> — Horner form (<code>result = result·x + coeff</code>, iterating coefficients high-to-low) halves the multiplications and is the idiomatic shape. <code>bigintToBytes</code> round-trips through a hex string with per-byte <code>parseInt</code>; a direct <code>Number(num &amp; 0xffn)</code> loop (right-shifting) avoids string allocation entirely. Both micro, both also read better.</p>
+</div>
+
+<h2>Cleanliness</h2>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C1 — Stale comments and naming drift</h3></header>
+<p><code>dkg-terms.ts:1</code> — header comment says <code>packages/proofs/src/dkg-terms.ts</code> (wrong package). <code>dkg-keyholder.ts:201, 215, 222</code> — comments still reference a parameter named <code>dkgId</code> that is now <code>deal</code>. Comments that contradict the code are worse than none.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C2 — <code>any</code> casts where <code>never</code> exhaustiveness belongs</h3></header>
+<p class="loc">dkg-keyholder.ts:369–380</p>
+<p><code>catch (error: any)</code> and two <code>(determinedAction as any)?.type</code> casts violate the project's own no-<code>any</code> rule. The switch over <code>determinedAction.type</code> is exhaustive, so the post-switch fallback is provably unreachable — replace it with a <code>default</code> case doing an <code>assertNever(determinedAction)</code> (parameter typed <code>never</code>), and type the catch as <code>unknown</code> with an <code>error instanceof Error</code> narrow. Deletes dead code and restores type safety at once.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C3 — Pointless dynamic import</h3></header>
+<p class="loc">dkg-terms.ts:58</p>
+<p><code>genDKGTerms</code> does <code>await import('@noble/secp256k1')</code> for <code>utils</code> while <code>Point</code> from the same module is imported statically at the top of the file. Nothing is being lazily loaded (the module is already resolved). Move <code>utils</code> to the static import — this is also an explicit AGENTS rule.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C4 — Dead code: <code>CalculatePublicKey</code> action, unused imports</h3></header>
+<p class="loc">dkg-actions.ts:8, threshold.ts:1</p>
+<p><code>DKGActionType.CalculatePublicKey = 'CK'</code> is never produced or consumed (the doc explicitly says Phase&nbsp;4 is invoked directly, not via the state machine) — delete it or wire it in. <code>threshold.ts</code> imports <code>CURVE</code> and never uses it. <code>dkg-actions.ts:1</code> imports <code>RevealedShare</code> unused.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C5 — <code>getSharesForReveal</code> is an awkward API</h3></header>
+<p class="loc">threshold.ts:90–109</p>
+<p>It takes data <em>and</em> a list of IDs to re-filter data the caller already filtered (the comment admits this: "Keep for validation, although data is already filtered"), uses O(n²) <code>includes</code>, silently drops unexpected shares, then silently truncates to <code>threshold</code>. Half validation, half formatting, fully ambiguous. Fold it into <code>reconstructPrivateKey</code> (which already slices to threshold) or reduce it to a pure format conversion with no ID filtering. Also note <code>reconstructPrivateKey</code>'s silent <code>slice(0, threshold)</code>: if a caller passes <code>t+k</code> shares of which one is corrupt, whether reconstruction succeeds depends on array order — an explicit "uses exactly the first <code>threshold</code> shares" doc line (or verifying the result against a supplied composite public key, which would catch V1/V7 corruptions too) would make failures deterministic. A <code>reconstructPrivateKey(shares, threshold, expectedPublicKey?)</code> overload is a one-liner given <code>G·sk</code>.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C6 — Duplicated index→idNum derivation</h3></header>
+<p class="loc">dkg-keyholder.ts:48, dkg-keyholder.ts:262</p>
+<p>The "sorted position + 1" rule lives in <code>initializeKeyholderPrivateState</code> and again in the PostShares loop. It's the single most correctness-critical convention in the protocol (it defines the interpolation x-coordinates). Centralize as <code>participantIdNum(terms, id): bigint</code> in <code>dkg-terms.ts</code> — it's also exactly what the V7 validation helper needs.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C7 — Test suite DRY</h3></header>
+<p class="loc">test/vinz.spec.ts</p>
+<p>Good coverage, but the commit→share→verify phase loop is hand-inlined ~8 times with small variations, each using <code>let updates: any[]</code> (no-<code>any</code> rule again). <code>runFullDKG</code> exists — extend it with an optional per-phase update-transformer hook (<code>(update, participantIndex, phase) =&gt; update</code>) and nearly every adversarial test collapses to a few lines of tamper logic. Also <code>applyDKGUpdates</code>'s <code>RevealShare</code> case declares a <code>const</code> without braces (test/vinz.spec.ts:92–100), violating the case-block-braces rule; and <code>applyDKGUpdates</code> mutates the participant sub-objects it spread-copied (shallow copy, then <code>nextState.participantContributions[id]!.commitments = ...</code> mutates the shared inner object) — harmless in current tests but a trap for anyone extending them.</p>
+</div>
+
+<div class="finding">
+<header><span class="badge low">Clean</span><h3>C8 — Package metadata</h3></header>
+<p class="loc">packages/vinz/package.json</p>
+<p>Add <code>"sideEffects": false</code> (the library is pure; lets bundlers tree-shake the barrel) and an <code>"engines": { "node": ">=18" }</code> field to match the README. Consider whether shipping <code>src/</code> in <code>files</code> is intentional (it's fine for sourcemap debugging, just deliberate-check it).</p>
+</div>
+
+<h2>Minor observations (no action required)</h2>
+<ul>
+	<li><code>helpers.ts:54</code> — <code>(k - (e·secret) % n + 2n·n) % n</code> is correct but reads like a puzzle; <code>etc.mod(k - e·secret, n)</code> says the same thing plainly.</li>
+	<li><code>decryptShare</code> rejects <code>shareValue ≤ 0</code>: a legitimate <code>P_i(j) ≡ 0 (mod n)</code> is astronomically improbable but technically valid Feldman output. Fine as-is; worth a one-line comment acknowledging the choice.</li>
+	<li><code>shareDecryptionKey</code> is retained in private state after Phase&nbsp;3 completes. It's needed for re-verification, but if D4's serializer lands, consider documenting when it can be dropped.</li>
+	<li><code>determineKeyholderAction</code> treats <code>distributedShares.length &lt; n</code> as "not posted" but <code>&gt; n</code> as posted — the V7 validation helper would make malformed counts unrepresentable at the storage boundary.</li>
+	<li>Zero-nonce AEAD reasoning (fresh ephemeral key per encryption ⇒ unique key ⇒ no nonce reuse) is sound and correctly documented in both files.</li>
+	<li>The timing side-channel documentation (T7) is exemplary — honest threat model, clear rationale for not mitigating, actionable guidance. More projects should write this section.</li>
+</ul>
+
+<h2>Suggested priority order</h2>
+<ol>
+	<li><strong>V1</strong> — enforce commitment count (small fix, real attack).</li>
+	<li><strong>V7 + C6</strong> — <code>validateUpdate</code> helper + centralized <code>idNum</code> (closes a family of caller-side holes).</li>
+	<li><strong>V2</strong> — fix the lost-update hazard (retain until observed, or document atomicity contract).</li>
+	<li><strong>V3 + V4 + D1</strong> — one "domain separation &amp; encoding" pass: terms-hash encoding, PoK context binding, unified ECIES with tagged KDF. These want to land together as a single format version.</li>
+	<li><strong>V5, V6, D5</strong> — error-model consistency (small, independent).</li>
+	<li><strong>D3</strong> — partial-decryption API (highest-leverage feature; changes what the library <em>is</em>).</li>
+	<li><strong>D2, D4</strong> — per-dealer verdicts; serialization helpers.</li>
+	<li>Perf and cleanliness items opportunistically.</li>
+</ol>
+
+</body>
+</html>
